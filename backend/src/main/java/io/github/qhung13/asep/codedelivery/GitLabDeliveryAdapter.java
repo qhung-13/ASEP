@@ -1,9 +1,13 @@
 package io.github.qhung13.asep.codedelivery;
 
 import io.github.qhung13.asep.integration.GitLabTestProjectReader;
+import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -19,17 +23,32 @@ import static io.github.qhung13.asep.codedelivery.TestProjectRemoteReconciliatio
 public final class GitLabDeliveryAdapter implements TestProjectDeliveryCoordinator.ReadPort,TestProjectDeliveryCoordinator.WritePort {
     public enum Mutation { BRANCH_CREATE,DRAFT_CREATE }
     public interface MutationBoundary {void require(TestProjectDeliveryRequest request,Mutation mutation);}
+    interface SendControls {
+        default void beforeSend(TestProjectDeliveryRequest r,Mutation m){}
+        default void afterMrResponse(){}
+        default boolean observationAvailable(){return true;}
+        SendControls NONE=new SendControls(){};
+    }
+    private final SendControls controls;
     private static final String API="/api/v4/projects/87786140",GIT="/qhung-13/asep-m01-sandbox.git";
+    private static final String MR_LIST = API + "/merge_requests";
+    private static final java.util.regex.Pattern PAGE_ONE_LINK =
+            java.util.regex.Pattern.compile("<([^<>]+)>\\s*;\\s*rel=\"(first|last)\"");
     private final DeliveryHttpTransport reads,writes;private final TestProjectDeliveryPreparation.Artifacts objects;
     private final GitLabTestProjectReader inspection;private final MutationBoundary boundary;private final Consumer<MergeRequest> effects;
     public GitLabDeliveryAdapter(DeliveryHttpTransport readTransport,DeliveryHttpTransport writeTransport,
             TestProjectDeliveryPreparation.Artifacts objects,GitLabTestProjectReader inspection,MutationBoundary boundary,Consumer<MergeRequest> effects){
+        this(readTransport,writeTransport,objects,inspection,boundary,effects,SendControls.NONE);
+    }
+    GitLabDeliveryAdapter(DeliveryHttpTransport readTransport,DeliveryHttpTransport writeTransport,
+            TestProjectDeliveryPreparation.Artifacts objects,GitLabTestProjectReader inspection,MutationBoundary boundary,Consumer<MergeRequest> effects,SendControls controls){
+        this.controls=Objects.requireNonNull(controls);
         this.reads=Objects.requireNonNull(readTransport);this.writes=Objects.requireNonNull(writeTransport);this.objects=Objects.requireNonNull(objects);
         this.inspection=Objects.requireNonNull(inspection);this.boundary=Objects.requireNonNull(boundary);this.effects=Objects.requireNonNull(effects);
     }
     @Override public GitLabTestProjectReader.Inspection inspect(TestProjectDeliveryRequest r){scope(r);return inspection.inspect(r.projectId(),r.targetBranch());}
     @Override public Observation read(TestProjectDeliveryRequest r){
-        scope(r);project();var target=target(r);var source=reads.exchange("GET",API+"/repository/branches/"+encoded(r.sourceBranch()),null,new byte[0]);
+        scope(r);if(!controls.observationAvailable())throw invalid();project();var target=target(r);var source=reads.exchange("GET",API+"/repository/branches/"+encoded(r.sourceBranch()),null,new byte[0]);
         boolean branchComplete=false;Branch branch=null;
         if(source.status()==404)branchComplete=true;
         else if(source.status()==200){var node=json(source);if(!r.sourceBranch().equals(text(node,"name")))throw invalid();branch=new Branch(r.projectId(),r.sourceBranch(),sha(node.get("commit"),"id"));branchComplete=true;}
@@ -37,8 +56,63 @@ public final class GitLabDeliveryAdapter implements TestProjectDeliveryCoordinat
         if(response.status()!=200) return new Observation(true,branchComplete,branch,false,List.of(),target);
         var list=json(response);if(!list.isArray())return new Observation(true,branchComplete,branch,false,List.of(),target);
         var mrs=new ArrayList<MergeRequest>();for(JsonNode node:list)mrs.add(mr(node));
-        boolean complete=GitLabTestProjectReader.CollectionObservation.singlePage(list.size(),response.headers()).complete();
+        boolean complete=completeMrPage(list.size(),response.headers(),reads.origin(),r.sourceBranch());
         return new Observation(true,branchComplete,branch,complete,mrs,target);
+    }
+
+    static boolean completeMrPage(int size,Map<String,List<String>> headers,URI origin,String sourceBranch) {
+        return completeFirstPage(size, headers, origin, MR_LIST,
+                Map.of("scope","all","state","all","source_branch",sourceBranch,"page","1","per_page","100"),
+                Map.of("id","87786140","order_by","created_at","sort","desc",
+                        "with_labels_details","false","with_merge_status_recheck","false"));
+    }
+
+    static boolean completeFirstPage(int size, Map<String,List<String>> headers, URI origin, String path,
+                                     Map<String,String> expected, Map<String,String> optional) {
+        var offsetHeaders = new HashMap<>(headers);
+        var links = new ArrayList<String>();
+        offsetHeaders.entrySet().removeIf(entry -> {
+            if (!entry.getKey().equalsIgnoreCase("Link")) return false;
+            links.addAll(entry.getValue());
+            return true;
+        });
+        if (!GitLabTestProjectReader.CollectionObservation.singlePage(size,offsetHeaders).complete()) return false;
+        var previous = headers.entrySet().stream().filter(entry -> entry.getKey().equalsIgnoreCase("X-Prev-Page"))
+                .flatMap(entry -> entry.getValue().stream()).toList();
+        if (previous.size()>1 || previous.stream().anyMatch(value -> !value.isBlank())) return false;
+        if (links.stream().allMatch(String::isBlank)) return true;
+        // GitLab may include redundant first/last references on a single page.
+        // Check both against the complete scoped request and never follow them.
+        var relations = new HashSet<String>();
+        for (String header : links) {
+            for (String link : header.split(",",-1)) {
+                var matcher = PAGE_ONE_LINK.matcher(link.trim());
+                if (!matcher.matches() || !relations.add(matcher.group(2))
+                        || !exactFirstPage(matcher.group(1),origin,path,expected,optional)) return false;
+            }
+        }
+        return relations.equals(java.util.Set.of("first","last"));
+    }
+
+    private static boolean exactFirstPage(String link, URI origin, String path,
+                                          Map<String,String> expected, Map<String,String> optional) {
+        try {
+            URI uri = URI.create(link);
+            if (!Objects.equals(uri.getScheme(),origin.getScheme())
+                    || !Objects.equals(uri.getRawAuthority(),origin.getRawAuthority())
+                    || !path.equals(uri.getRawPath()) || uri.getRawFragment()!=null
+                    || uri.getRawQuery()==null) return false;
+            var seen = new HashSet<String>();
+            for (String parameter : uri.getRawQuery().split("&",-1)) {
+                String[] pair = parameter.split("=",2);
+                if (pair.length!=2 || !seen.add(pair[0])) return false;
+                String wanted = expected.containsKey(pair[0]) ? expected.get(pair[0]) : optional.get(pair[0]);
+                if (!URLDecoder.decode(pair[1],StandardCharsets.UTF_8).equals(wanted)) return false;
+            }
+            return seen.containsAll(expected.keySet());
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
     }
     @Override public void push(TestProjectDeliveryRequest r,TestProjectDeliveryPreparation.Prepared candidate){
         prepared(r,candidate);boundary.require(r,Mutation.BRANCH_CREATE);project();target(r);
@@ -47,6 +121,7 @@ public final class GitLabDeliveryAdapter implements TestProjectDeliveryCoordinat
         var refs=GitReceivePack.advertisement(advertisement.body());
         if(!r.expectedTargetSha().equals(refs.refs().get("refs/heads/main"))||refs.refs().containsKey("refs/heads/"+r.sourceBranch()))throw conflict();
         byte[] pack=GitReceivePack.createRequest(r,objects);boundary.require(r,Mutation.BRANCH_CREATE);
+        controls.beforeSend(r,Mutation.BRANCH_CREATE);boundary.require(r,Mutation.BRANCH_CREATE);
         var result=writes.exchange("POST",GIT+"/git-receive-pack","application/x-git-receive-pack-request",pack);
         if(result.status()!=200||!"application/x-git-receive-pack-result".equals(result.header("Content-Type")))throw invalid();
         GitReceivePack.confirmed(result.body(),r.sourceBranch());
@@ -57,8 +132,9 @@ public final class GitLabDeliveryAdapter implements TestProjectDeliveryCoordinat
                 ||current.branch()==null||!r.candidateCommitSha().equals(current.branch().head())||!r.expectedTargetSha().equals(current.targetHead()))throw conflict();
         byte[] body=JdbcDeliveryLedger.JSON.writeValueAsBytes(Map.of("source_branch",r.sourceBranch(),"target_branch","main","title",candidate.draft().title(),"description",candidate.draft().body(),"remove_source_branch",false,"squash",false));
         boundary.require(r,Mutation.DRAFT_CREATE);
+        controls.beforeSend(r,Mutation.DRAFT_CREATE);boundary.require(r,Mutation.DRAFT_CREATE);
         var response=writes.exchange("POST",API+"/merge_requests","application/json",body);
-        if(response.status()!=201)throw invalid();MergeRequest observed=mr(json(response));
+        if(response.status()!=201)throw invalid();controls.afterMrResponse();MergeRequest observed=mr(json(response));
         // Persist actual server identity/head even if source drifted during creation.
         if(observed.projectId()!=r.projectId()||observed.sourceProjectId()!=r.projectId()||observed.targetProjectId()!=r.projectId()
                 ||!r.sourceBranch().equals(observed.source())||!candidate.draft().title().equals(observed.title())||!candidate.draft().body().equals(observed.body()))throw invalid();

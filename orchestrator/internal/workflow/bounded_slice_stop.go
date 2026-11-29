@@ -13,7 +13,21 @@ import (
 // Stopping remains possible after policy/deadline expiry; it cannot create a
 // successor or delivery intent. The exact run/version/task/epoch still fence it.
 func (s *Store) StopSyntheticSlice(ctx context.Context, c SliceAdvance, disposition string) (advanceReceipt, error) {
-	if (disposition != "BLOCKED" && disposition != "ESCALATED") || !canonicalUUID(c.OperationID) || !canonicalUUID(c.Lease.RunID) || !isLowerHex(c.SourceFingerprint, 64) || !strings.HasPrefix(c.EvidenceRef, "synthetic:") || len(c.EvidenceRef) > 256 {
+	return s.stopBoundedSlice(ctx, c, disposition, false)
+}
+func (s *Store) StopVnT16Execution(ctx context.Context, c SliceAdvance) (advanceReceipt, error) {
+	disposition := map[string]string{"INVESTIGATING": "ESCALATED", "PLANNING": "ESCALATED", "IMPLEMENTING": "FAILED", "VERIFYING": "BLOCKED"}[c.Lease.Stage]
+	if disposition == "" || c.Lease.ClaimantID != ControllerClaimant {
+		return advanceReceipt{}, ErrDeliveryDenied
+	}
+	return s.stopBoundedSlice(ctx, c, disposition, true)
+}
+func (s *Store) stopBoundedSlice(ctx context.Context, c SliceAdvance, disposition string, local bool) (advanceReceipt, error) {
+	prefix := "synthetic:"
+	if local {
+		prefix = "vn-t16:"
+	}
+	if (disposition != "BLOCKED" && disposition != "ESCALATED" && !(local && disposition == "FAILED")) || !canonicalUUID(c.OperationID) || !canonicalUUID(c.Lease.RunID) || !isLowerHex(c.SourceFingerprint, 64) || !strings.HasPrefix(c.EvidenceRef, prefix) || len(c.EvidenceRef) > 256 {
 		return advanceReceipt{}, ErrTransitionRejected
 	}
 	digest, err := sliceStopDigest(c, disposition)
@@ -25,9 +39,9 @@ func (s *Store) StopSyntheticSlice(ctx context.Context, c SliceAdvance, disposit
 		return advanceReceipt{}, err
 	}
 	defer tx.Rollback()
-	var state, source string
+	var state, source, policy string
 	var version, epoch int64
-	err = tx.QueryRowContext(ctx, `SELECT r.state,r.run_version,r.policy_epoch,r.source_fingerprint_sha256 FROM orchestration.workflow_runs r JOIN orchestration.workflow_slice_profiles p ON p.run_id=r.run_id WHERE r.run_id=$1::uuid AND r.subject_key LIKE p.scope_prefix || ':%' FOR UPDATE OF r`, c.Lease.RunID).Scan(&state, &version, &epoch, &source)
+	err = tx.QueryRowContext(ctx, `SELECT r.state,r.run_version,r.policy_epoch,r.source_fingerprint_sha256,r.policy_id FROM orchestration.workflow_runs r JOIN orchestration.workflow_slice_profiles p ON p.run_id=r.run_id WHERE r.run_id=$1::uuid AND r.subject_key LIKE p.scope_prefix || ':%' FOR UPDATE OF r`, c.Lease.RunID).Scan(&state, &version, &epoch, &source, &policy)
 	if err != nil {
 		return advanceReceipt{}, ErrTransitionRejected
 	}
@@ -35,6 +49,9 @@ func (s *Store) StopSyntheticSlice(ctx context.Context, c SliceAdvance, disposit
 		return prior, nil
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		return advanceReceipt{}, e
+	}
+	if local != pricingExecutionPolicy(policy) {
+		return advanceReceipt{}, ErrDeliveryDenied
 	}
 	if version != c.ExpectedRunVersion || epoch != c.PolicyEpoch || state != c.Lease.Stage || source != c.SourceFingerprint {
 		return advanceReceipt{}, ErrTransitionRejected

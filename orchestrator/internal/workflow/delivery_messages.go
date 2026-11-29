@@ -153,8 +153,9 @@ type DeliveryCallback struct {
 	ResidualRace          bool    `json:"residualRace"`
 }
 type DeliveryOutcomeEnvelope struct {
-	Callback    DeliveryCallback `json:"callback"`
-	PayloadHash string           `json:"payloadHash"`
+	Callback      DeliveryCallback `json:"callback"`
+	PayloadHash   string           `json:"payloadHash"`
+	SuccessorHash string           `json:"successorHash,omitempty"`
 }
 
 func (c DeliveryCallback) hash() string {
@@ -227,8 +228,23 @@ func (s *Store) AcceptDeliveryOutcome(ctx context.Context, envelope DeliveryOutc
 		return err
 	}
 	requestHash, _ := request.Hash()
-	if expectedHash != requestHash || expectedHash != c.RequestHash || request.OperationID != c.OperationID || request.RunID != c.RunID || request.RunVersion != c.ExpectedRunVersion || !c.valid(request.CandidateCommitSHA) || c.hash() != envelope.PayloadHash {
+	payloadHash := c.hash()
+	if envelope.SuccessorHash != "" {
+		if !isLowerHex(envelope.SuccessorHash, 64) {
+			return ErrDeliveryDenied
+		}
+		payloadHash = contractHash([]string{"asep.vn-t16.successor-callback.v1", payloadHash, envelope.SuccessorHash})
+	}
+	if expectedHash != requestHash || expectedHash != c.RequestHash || request.OperationID != c.OperationID || request.RunID != c.RunID || request.RunVersion != c.ExpectedRunVersion || !c.valid(request.CandidateCommitSHA) || payloadHash != envelope.PayloadHash {
 		return ErrDeliveryDenied
+	}
+	var successor PricingSuccessor
+	var successorProof PricingContinuationProof
+	if envelope.SuccessorHash != "" {
+		successor, successorProof, err = readPricingSuccessor(ctx, tx, c.OperationID, envelope.SuccessorHash)
+		if err != nil || !successor.matches(request) || c.Revision <= successor.LedgerRevision {
+			return ErrDeliveryDenied
+		}
 	}
 	var prior string
 	err = tx.QueryRowContext(ctx, `SELECT payload_hash FROM orchestration.delivery_outcome_inbox WHERE callback_id=$1::uuid`, c.CallbackID).Scan(&prior)
@@ -307,7 +323,11 @@ func (s *Store) AcceptDeliveryOutcome(ctx context.Context, envelope DeliveryOutc
 	if state == "DELIVERY_PENDING" {
 		expiry, policyErr := lockDeliveryPolicy(ctx, tx, policy, epoch)
 		var proofCurrent bool
-		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM orchestration.delivery_review_evidence WHERE evidence_id=$1::uuid AND revoked_at IS NULL AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM orchestration.controlled_candidate_evidence WHERE evidence_id=$1::uuid AND (revoked_at IS NOT NULL OR expires_at<=clock_timestamp())) AND clock_timestamp()<$2::timestamptz`, evidenceID, expiry).Scan(&proofCurrent) != nil {
+		if envelope.SuccessorHash != "" {
+			context, unavailable := readPricingSuccessorContext(ctx, tx, c.OperationID, successor.Request.PolicyEpoch)
+			proofCurrent = unavailable == nil && context.validate(successor, successorProof) == nil
+			policyErr = unavailable // the separately bounded window validates the original checkpoint and current delivery policy
+		} else if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM orchestration.delivery_review_evidence WHERE evidence_id=$1::uuid AND revoked_at IS NULL AND expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM orchestration.controlled_candidate_evidence WHERE evidence_id=$1::uuid AND (revoked_at IS NOT NULL OR expires_at<=clock_timestamp())) AND clock_timestamp()<$2::timestamptz`, evidenceID, expiry).Scan(&proofCurrent) != nil {
 			return ErrDeliveryDenied
 		}
 		clean = bound && version == request.RunVersion && policyErr == nil && proofCurrent

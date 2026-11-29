@@ -474,6 +474,35 @@ func (f *boundedFixture) confirmedDelivery(t *testing.T, run string, lost bool) 
 		t.Fatal("Go outcome not confirmed", err)
 	}
 }
+func TestBoundedSliceRevocationBeforeAcceptingValidPlan(t *testing.T) {
+	f := newBoundedFixture(t)
+	command, run, app := f.admit(t, "16301", sliceLimits())
+	investigation, input, finding := f.stage(t, command, run.RunID, "INVESTIGATING", "success")
+	f.advance(t, investigation, input, finding)
+	planning, input, plan := f.stage(t, command, run.RunID, "PLANNING", "success")
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.policyDB.ExecContext(f.ctx, `UPDATE orchestration.delivery_policies SET enabled=false WHERE policy_id=$1`, f.policy); err != nil {
+		t.Fatal(err)
+	}
+	operation := f.id(t)
+	for range 2 {
+		if _, err := f.store.AcceptSliceAgentResult(f.ctx, planning, input, operation, raw); !errors.Is(err, workflow.ErrDeliveryDenied) {
+			t.Fatal("revoked policy accepted the completed plan or returned an unrelated error", err)
+		}
+	}
+	var implementationTasks int
+	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM orchestration.task_deliveries WHERE run_id=$1::uuid AND stage='IMPLEMENTING'`, run.RunID).Scan(&implementationTasks); err != nil || implementationTasks != 0 {
+		t.Fatal("revoked planning gate left an implementation task", err)
+	}
+	f.stop(t, command, planning, "BLOCKED", "revoked-before-plan-commit")
+	f.noDelivery(t, run.RunID, "BLOCKED")
+	app.finish(t)
+	f.peer.finish(t)
+}
+
 func TestBoundedSliceSafetyMatrix(t *testing.T) {
 	cases := []string{"failed-tests-block", "correction-success", "correction-budget-exhaustion", "policy-revoked", "stale-candidate", "model-token-budget", "model-call-budget", "elapsed-budget", "model-unavailable", "unknown-mr-response", "stale-source-result"}
 	for index, scenario := range cases {

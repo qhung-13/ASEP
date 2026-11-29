@@ -1,0 +1,35 @@
+# Offline synthetic intake. Use the separate dummy credential source.
+[Unit]
+Description=ASEP VN-T16 isolated synthetic intake
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=jira-read.token:/etc/asep/vn-t16/jira-smoke.token
+RuntimeDirectory=asep-vn-t16-intake
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+StateDirectory=asep-vn-t16-intake
+StateDirectoryMode=0700
+RuntimeMaxSec=300s
+Restart=no
+KillMode=control-group
+TimeoutStopSec=5s
+UMask=0077
+LimitCORE=0
+MemorySwapMax=0
+MemoryMax=2G
+TasksMax=64
+CPUQuota=200%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+InaccessiblePaths=/tmp /var/tmp /dev/shm
+StandardOutput=null
+StandardError=null
+WorkingDirectory=/opt/asep/vn-t16
+ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -XX:-HeapDumpOnOutOfMemoryError -XX:-UsePerfData -XX:+DisableAttachMechanism -Djava.io.tmpdir=%t/asep-vn-t16-intake -Dloader.main=io.github.qhung13.asep.integration.internal.jira.VnT16IntakeCredentialCheck -cp /opt/asep/vn-t16/asep-backend.jar org.springframework.boot.loader.launch.PropertiesLauncher synthetic-handoff
+ExecStopPost=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -XX:-HeapDumpOnOutOfMemoryError -XX:-UsePerfData -XX:+DisableAttachMechanism -Djava.io.tmpdir=%t/asep-vn-t16-intake -Dloader.main=io.github.qhung13.asep.integration.internal.jira.VnT16IntakeCredentialCheck -cp /opt/asep/vn-t16/asep-backend.jar org.springframework.boot.loader.launch.PropertiesLauncher retire-synthetic

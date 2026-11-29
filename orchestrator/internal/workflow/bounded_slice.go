@@ -130,8 +130,18 @@ type SliceAdvance struct {
 // worker "tests passed" field. Verification is accepted only from the existing
 // protected candidate-evidence table, independently issued by the authority role.
 func (s *Store) AdvanceSyntheticSlice(ctx context.Context, c SliceAdvance) (advanceReceipt, error) {
+	return s.advanceBoundedSlice(ctx, c, false)
+}
+
+// Shared transaction/receipt engine; live eligibility is independently constrained
+// by the protected VN-T16 wrapper, not a caller-selected synthetic flag.
+func (s *Store) advanceBoundedSlice(ctx context.Context, c SliceAdvance, local bool) (advanceReceipt, error) {
+	prefix := "synthetic:"
+	if local {
+		prefix = "vn-t16:"
+	}
 	next := map[string]string{"INVESTIGATING": "PLANNING", "PLANNING": "IMPLEMENTING", "IMPLEMENTING": "VERIFYING", "VERIFYING": "REVIEWING"}[c.Lease.Stage]
-	if next == "" || !canonicalUUID(c.OperationID) || !isLowerHex(c.SourceFingerprint, 64) || !strings.HasPrefix(c.EvidenceRef, "synthetic:") || len(c.EvidenceRef) > 256 {
+	if next == "" || !canonicalUUID(c.OperationID) || !isLowerHex(c.SourceFingerprint, 64) || !strings.HasPrefix(c.EvidenceRef, prefix) || len(c.EvidenceRef) > 256 {
 		return advanceReceipt{}, ErrTransitionRejected
 	}
 	digest, err := sliceAdvanceDigest(c)
@@ -160,7 +170,9 @@ func (s *Store) AdvanceSyntheticSlice(ctx context.Context, c SliceAdvance) (adva
 	} else if !errors.Is(e, sql.ErrNoRows) {
 		return advanceReceipt{}, e
 	}
-	if err != nil || state != c.Lease.Stage || version != c.ExpectedRunVersion || epoch != c.PolicyEpoch || source != c.SourceFingerprint {
+	pricingLabel, _ := pricingSubject(policy)
+	if err != nil || state != c.Lease.Stage || version != c.ExpectedRunVersion || epoch != c.PolicyEpoch || source != c.SourceFingerprint ||
+		local && (pricingLabel == "" || subject != pricingLabel) || !local && pricingLabel != "" {
 		return advanceReceipt{}, ErrTransitionRejected
 	}
 	if err = checkBoundedPolicy(ctx, tx, c.Lease.RunID, epoch); err != nil {
@@ -176,10 +188,15 @@ func (s *Store) AdvanceSyntheticSlice(ctx context.Context, c SliceAdvance) (adva
 	}
 	artifactRef := c.EvidenceRef
 	if c.Lease.Stage == "IMPLEMENTING" {
-		if err = s.requireSliceCandidateSeal(ctx, tx, c, version, policy, epoch); err != nil {
+		if local {
+			err = requireVnT16Candidate(ctx, tx, c, version)
+		} else {
+			err = s.requireSliceCandidateSeal(ctx, tx, c, version, policy, epoch)
+		}
+		if err != nil {
 			return advanceReceipt{}, err
 		}
-		artifactRef = "synthetic:candidate:" + c.SealedCandidateEvidenceID
+		artifactRef = prefix + "candidate:" + c.SealedCandidateEvidenceID
 	} else if c.SealedCandidateEvidenceID != "" {
 		return advanceReceipt{}, ErrTransitionRejected
 	}
@@ -188,6 +205,10 @@ func (s *Store) AdvanceSyntheticSlice(ctx context.Context, c SliceAdvance) (adva
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM orchestration.workflow_slice_reservations WHERE task_id=$1::uuid AND run_id=$2::uuid AND attempt_id=$3::uuid AND lease_epoch=$4)`, c.Lease.TaskID, c.Lease.RunID, c.Lease.AttemptID, c.Lease.LeaseEpoch).Scan(&fresh)
 		if err != nil || !fresh {
 			return advanceReceipt{}, ErrTransitionRejected
+		}
+	} else if local {
+		if err = requireVnT16Candidate(ctx, tx, c, version); err != nil {
+			return advanceReceipt{}, err
 		}
 	} else {
 		id := strings.TrimPrefix(c.EvidenceRef, "synthetic:candidate:")

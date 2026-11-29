@@ -17,10 +17,10 @@ done
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # proof-only and cleanup-failure exercise this harness, never production behavior.
 mode="${ASEP_VN_T11_HARNESS_MODE:-all}"
-case "$mode" in all|proof-only|cleanup-failure|heartbeat|b2|rf06-process|rf07a|rf07b|rf08|rf09|rf10|manual-admission|delivery-authority|bounded-slice) ;; *) echo 'ERROR: invalid harness verification mode' >&2; exit 2 ;; esac
+case "$mode" in all|proof-only|cleanup-failure|heartbeat|b2|rf06-process|rf07a|rf07b|rf08|rf09|rf10|manual-admission|delivery-authority|bounded-slice|vn-t16-admission|vn-t16-closeout|vn-t16-execution) ;; *) echo 'ERROR: invalid harness verification mode' >&2; exit 2 ;; esac
 # The cross-component fixture is required in full and manual-admission runs.
 # Other focused VN-T11 modes keep their existing toolchain requirements.
-if [[ "$mode" == all || "$mode" == manual-admission || "$mode" == delivery-authority || "$mode" == bounded-slice ]]; then
+if [[ "$mode" == all || "$mode" == manual-admission || "$mode" == delivery-authority || "$mode" == bounded-slice || "$mode" == vn-t16-admission || "$mode" == vn-t16-execution ]]; then
   command -v java >/dev/null || { echo 'ERROR: Java 21+ required for private admission fixture' >&2; exit 2; }
 fi
 run_id="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
@@ -50,7 +50,7 @@ cleanup() {
   local result=$? cid actual cleanup_failed=false
   trap - EXIT INT TERM
   stop_active
-  for resource in flyway_delivery flyway_v14 flyway_v13 flyway_v12 flyway_v11 flyway_v10 flyway_v9 flyway_v8 flyway_v7 flyway_v6 flyway postgres; do
+  for resource in flyway_delivery flyway_v20_validate flyway_v20_migrate flyway_v19_validate flyway_v19_migrate flyway_v18_validate flyway_v18_migrate flyway_v17_validate flyway_v17_migrate flyway_v16_validate flyway_v14 flyway_v13 flyway_v12 flyway_v11 flyway_v10 flyway_v9 flyway_v8 flyway_v7 flyway_v6 flyway postgres; do
     if [[ -s "$private_dir/$resource.cid" ]]; then
       read -r cid < "$private_dir/$resource.cid" || true
       [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || { cleanup_failed=true; continue; }
@@ -91,7 +91,7 @@ run_bounded() {
   active_group=''
 }
 
-if [[ "$mode" == all || "$mode" == manual-admission || "$mode" == delivery-authority || "$mode" == bounded-slice ]]; then
+if [[ "$mode" == all || "$mode" == manual-admission || "$mode" == delivery-authority || "$mode" == bounded-slice || "$mode" == vn-t16-admission || "$mode" == vn-t16-execution ]]; then
   phase='compile private Java admission pipe peer'
   export ASEP_VN_T12_JAVA_BIN="$(command -v java)"
   export ASEP_VN_T12_JAVA_CLASSPATH_FILE="$private_dir/java-classpath"
@@ -194,13 +194,16 @@ GRANT SELECT, INSERT ON public.guard_mutation_probe TO asep_orch_runtime;
 GRANT USAGE ON SEQUENCE public.guard_mutation_probe_id_seq TO asep_orch_runtime;
 SQL
 
-phase='Flyway V1-V5'
+target=5
+if [[ "$mode" == vn-t16-execution ]]; then target=16; fi
+if [[ "$mode" == vn-t16-admission || "$mode" == vn-t16-closeout ]]; then target=13; fi
+phase="Flyway V1-V$target"
 printf 'FLYWAY_URL=jdbc:postgresql://127.0.0.1:%s/%s\nFLYWAY_USER=asep_orch_migrator\nFLYWAY_PASSWORD=%s\nFLYWAY_SCHEMAS=orchestration\nFLYWAY_DEFAULT_SCHEMA=orchestration\nFLYWAY_BASELINE_ON_MIGRATE=false\n' \
   "$port" "$database" "$migrator_password" > "$private_dir/flyway.env"
 docker_cmd create --cidfile "$private_dir/flyway.cid" \
   --name "asep-vnt11-flyway-$run_id" --label "$owner_label=$run_id" \
   --network host --env-file "$private_dir/flyway.env" \
-  -v "$PWD/db/migrations:/flyway/sql:ro" flyway/flyway:11 -target=5 migrate >"$private_dir/flyway-create.log" 2>&1
+  -v "$PWD/db/migrations:/flyway/sql:ro" flyway/flyway:11 "-target=$target" migrate >"$private_dir/flyway-create.log" 2>&1
 flyway_id="$(cat "$private_dir/flyway.cid")"
 docker_cmd start "$flyway_id" >/dev/null
 run_bounded 120 docker wait "$flyway_id" > "$private_dir/flyway-exit"
@@ -209,7 +212,32 @@ run_bounded 120 docker wait "$flyway_id" > "$private_dir/flyway-exit"
 phase='migration and least-privilege assertions'
 history="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c \
   "SELECT string_agg(version,',' ORDER BY installed_rank) FROM orchestration.flyway_schema_history WHERE success")"
-[[ "$history" == '1,2,3,4,5' ]] || fail
+[[ "$history" == "$(seq -s, 1 "$target")" ]] || fail
+if [[ "$mode" == vn-t16-execution ]]; then
+  for resource in flyway_v16_validate flyway_v17_migrate flyway_v17_validate flyway_v18_migrate flyway_v18_validate flyway_v19_migrate flyway_v19_validate flyway_v20_migrate flyway_v20_validate; do
+    phase="VN-T16 upgrade $resource"
+    action=validate
+    target=17
+    if [[ "$resource" == flyway_v16_validate ]]; then target=16; fi
+    if [[ "$resource" == flyway_v18_* ]]; then target=18; fi
+    if [[ "$resource" == flyway_v19_* ]]; then target=19; fi
+    if [[ "$resource" == flyway_v20_* ]]; then target=20; fi
+    if [[ "$resource" == *_migrate ]]; then action=migrate; fi
+    docker_cmd create --cidfile "$private_dir/$resource.cid" --label "$owner_label=$run_id" \
+      --network host --env-file "$private_dir/flyway.env" \
+      -v "$PWD/db/migrations:/flyway/sql:ro" flyway/flyway:11 "-target=$target" "$action" \
+      >"$private_dir/$resource-create.log" 2>&1
+    container_id="$(cat "$private_dir/$resource.cid")"
+    docker_cmd start "$container_id" >/dev/null
+    run_bounded 120 docker wait "$container_id" >"$private_dir/$resource-exit"
+    [[ "$(cat "$private_dir/$resource-exit")" == 0 ]] || fail
+  done
+  history="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c \
+    "SELECT string_agg(version,',' ORDER BY installed_rank) FROM orchestration.flyway_schema_history WHERE success")"
+  [[ "$history" == "$(seq -s, 1 20)" ]] || fail
+  echo 'VN-T16 disposable Flyway V16 validation and V17–V20 migrate + validate PASS'
+fi
+phase='least-privilege assertions'
 rights="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c \
   "SELECT has_table_privilege('asep_orch_runtime','orchestration.workflow_runs','INSERT'),has_schema_privilege('asep_orch_runtime','orchestration','CREATE'),has_table_privilege('asep_orch_runtime','orchestration.flyway_schema_history','UPDATE'),has_table_privilege('asep_orch_runtime','orchestration.workflow_transitions','SELECT'),has_table_privilege('asep_orch_runtime','orchestration.workflow_transitions','INSERT'),has_table_privilege('asep_orch_runtime','orchestration.workflow_transitions','UPDATE'),has_table_privilege('asep_orch_runtime','orchestration.workflow_transitions','DELETE')")"
 [[ "$rights" == 't|f|f|t|t|f|f' ]] || fail
@@ -233,6 +261,33 @@ export ASEP_VN_T11_DISPOSABLE_NONCE="$nonce"
 export ASEP_VN_T10_TEST_PREFIX="synthetic:vn-t10-it-${run_id}"
 export ASEP_ORCHESTRATOR_DEV_TOKEN_FILE="$private_dir/token"
 export ASEP_VN_T10_GO_BIN="$(command -v go)"
+
+if [[ "$mode" == vn-t16-execution ]]; then
+  phase='VN-T16 real contract boundaries and independent pricing verification'
+  ASEP_DELIVERY_AUTHORITY_TEST_PASSWORD="$authority_password" \
+  ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
+  run_bounded 180 go test -race -count=1 -tags=integration,deliveryauthority -timeout=150s -v \
+    -run '^TestVnT16Execution' ./internal/deliveryapi
+  ASEP_DELIVERY_AUTHORITY_TEST_PASSWORD="$authority_password" \
+  ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
+  run_bounded 120 go test -race -count=1 -tags=integration,deliveryauthority -timeout=90s -v \
+    -run '^Test(VnT16(Execution|ExpiredInvestigationCloseout)|ControlledDelivery|DeliveryAuthority)' ./internal/workflow
+  exit 0
+fi
+
+if [[ "$mode" == vn-t16-admission ]]; then
+  phase='VN-T16 controlled Jira, Java intake and Go admission'
+  run_bounded 120 go test -race -count=1 -tags=integration -timeout=90s -v \
+    -run '^TestVnT16ControlledJiraAdmission$' ./internal/deliveryapi
+  exit 0
+fi
+
+if [[ "$mode" == vn-t16-closeout ]]; then
+  phase='VN-T16 expired investigation closeout'
+  run_bounded 60 go test -race -count=1 -tags=integration -timeout=45s -v \
+    -run '^TestVnT16ExpiredInvestigationCloseout$' ./internal/workflow
+  exit 0
+fi
 
 phase='Go dependencies and format'
 run_bounded 120 go mod download

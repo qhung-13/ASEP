@@ -10,11 +10,20 @@ import javax.net.ssl.SSLContext;
  */
 public final class GoDeliveryAuthoritySource implements TestProjectCurrentPolicyVerifier.AuthoritySource,AutoCloseable {
     private final InternalDeliveryHttp channel;private final UUID operation;
-    public GoDeliveryAuthoritySource(URI origin,UUID operation,SSLContext identity,String pin,Duration deadline){this.operation=java.util.Objects.requireNonNull(operation);channel=new InternalDeliveryHttp(origin,identity,pin,deadline);}
+    private final String suffix;
+    public GoDeliveryAuthoritySource(URI origin,UUID operation,SSLContext identity,String pin,Duration deadline){
+        this(origin,operation,identity,pin,deadline,null);
+    }
+    GoDeliveryAuthoritySource(URI origin,UUID operation,SSLContext identity,String pin,Duration deadline,String successorHash){
+        this.operation=java.util.Objects.requireNonNull(operation);
+        if(successorHash!=null&&!successorHash.matches("[0-9a-f]{64}"))throw ProtectedDeliveryRuntime.denied();
+        suffix=successorHash==null?"":"/"+successorHash;
+        channel=new InternalDeliveryHttp(origin,identity,pin,deadline);
+    }
     @Override public TestProjectCurrentPolicyVerifier.Snapshot read(UUID run,UUID attempt){
         try{
             if(run==null||attempt==null)throw new IllegalStateException();
-            byte[] body=channel.exchange("GET","/internal/v1/delivery-authority/"+operation+"/"+run+"/"+attempt,new byte[0]);
+            byte[] body=channel.exchange("GET","/internal/v1/delivery-authority/"+operation+"/"+run+"/"+attempt+suffix,new byte[0]);
             var result=JdbcDeliveryLedger.JSON.readValue(body,TestProjectCurrentPolicyVerifier.Snapshot.class);
             if(!operation.equals(result.operationId())||!run.equals(result.runId())||!attempt.equals(result.attemptId()))throw new IllegalStateException();return result;
         }catch(RuntimeException denied){throw new IllegalStateException("Workflow authority unavailable or denied");}

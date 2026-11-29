@@ -23,7 +23,7 @@ func confirmedCallback(f deliveryFixture, revision int64) DeliveryCallback {
 func mustRequestHash(r DeliveryRequest) string { hash, _ := r.Hash(); return hash }
 func sendCallback(t *testing.T, f deliveryFixture, c DeliveryCallback) {
 	t.Helper()
-	if err := f.store.AcceptDeliveryOutcome(testContext(t), DeliveryOutcomeEnvelope{c, c.hash()}); err != nil {
+	if err := f.store.AcceptDeliveryOutcome(testContext(t), DeliveryOutcomeEnvelope{Callback: c, PayloadHash: c.hash()}); err != nil {
 		t.Fatal("callback rejected", err)
 	}
 }
@@ -132,7 +132,7 @@ func TestDeliveryMessagesRejectsForgedAndWrongScopeOutcomes(t *testing.T) {
 			if fault == "hash" {
 				hash = strings.Repeat("0", 64)
 			}
-			if f.store.AcceptDeliveryOutcome(testContext(t), DeliveryOutcomeEnvelope{c, hash}) == nil {
+			if f.store.AcceptDeliveryOutcome(testContext(t), DeliveryOutcomeEnvelope{Callback: c, PayloadHash: hash}) == nil {
 				t.Fatal("forged callback accepted")
 			}
 		})
@@ -150,7 +150,7 @@ func TestDeliveryMessagesConcurrentCallbacksKeepOneCompletion(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			failures <- f.store.AcceptDeliveryOutcome(ctx, DeliveryOutcomeEnvelope{callback, callback.hash()})
+			failures <- f.store.AcceptDeliveryOutcome(ctx, DeliveryOutcomeEnvelope{Callback: callback, PayloadHash: callback.hash()})
 		}()
 	}
 	close(start)
@@ -177,7 +177,7 @@ func TestDeliveryMessagesRollbackOnOutcomeAuditFailure(t *testing.T) {
 	}
 	defer migration.ExecContext(ctx, `DROP TRIGGER `+name+` ON orchestration.workflow_outbox; DROP FUNCTION orchestration.`+name+`()`) // owned fixture only
 	c := confirmedCallback(f, 5)
-	if f.store.AcceptDeliveryOutcome(ctx, DeliveryOutcomeEnvelope{c, c.hash()}) == nil {
+	if f.store.AcceptDeliveryOutcome(ctx, DeliveryOutcomeEnvelope{Callback: c, PayloadHash: c.hash()}) == nil {
 		t.Fatal("audit failure acknowledged")
 	}
 	var state string

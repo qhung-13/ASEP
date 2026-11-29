@@ -18,9 +18,13 @@ import (
 const ReaderIdentity = "spiffe://asep.local/code-delivery"
 
 var pathPattern = regexp.MustCompile(`^/internal/v1/delivery-authority/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+var successorHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type Source interface {
 	CurrentDeliveryAuthority(context.Context, string, string, string) (workflow.DeliveryAuthority, error)
+}
+type pricingSuccessorSource interface {
+	CurrentPricingSuccessorAuthority(context.Context, string, string, string, string) (workflow.DeliveryAuthority, error)
 }
 
 // TLSConfig must be used on a dedicated internal listener with a protected
@@ -43,14 +47,31 @@ func New(source Source) (http.Handler, error) {
 			http.Error(w, "authority denied", http.StatusForbidden)
 			return
 		}
-		match := pathPattern.FindStringSubmatch(r.URL.EscapedPath())
+		path := r.URL.EscapedPath()
+		var successorHash string
+		if len(path) > 65 && path[len(path)-65] == '/' && successorHashPattern.MatchString(path[len(path)-64:]) {
+			successorHash = path[len(path)-64:]
+			path = path[:len(path)-65]
+		}
+		match := pathPattern.FindStringSubmatch(path)
 		if r.Method != http.MethodGet || len(match) != 4 || r.URL.RawQuery != "" {
 			http.Error(w, "authority denied", http.StatusNotFound)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		value, err := source.CurrentDeliveryAuthority(ctx, match[1], match[2], match[3])
+		var value workflow.DeliveryAuthority
+		var err error
+		if successorHash != "" {
+			successor, ok := source.(pricingSuccessorSource)
+			if !ok {
+				http.Error(w, "authority denied", http.StatusNotFound)
+				return
+			}
+			value, err = successor.CurrentPricingSuccessorAuthority(ctx, match[1], match[2], match[3], successorHash)
+		} else {
+			value, err = source.CurrentDeliveryAuthority(ctx, match[1], match[2], match[3])
+		}
 		if err != nil {
 			http.Error(w, "authority unavailable or denied", http.StatusConflict)
 			return

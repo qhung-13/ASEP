@@ -23,6 +23,11 @@ public final class GoDeliveryMessages implements DeliveryMessagePump.Channel,Aut
     @Override public DeliveryIntentInbox.Envelope claim(){return post("/internal/v1/delivery-intents/claim",Map.of(),DeliveryIntentInbox.Envelope.class);}
     @Override public void acknowledge(UUID message,String hash,UUID token){acknowledged("/internal/v1/delivery-intents/ack",Map.of("messageId",message,"messageHash",hash,"claimToken",token));}
     @Override public void outcome(TestProjectDeliveryRecord.Callback callback){acknowledged("/internal/v1/delivery-outcomes",Map.of("callback",callback,"payloadHash",callback.bodyHash()));}
+    void outcome(TestProjectDeliveryRecord.Callback callback, String successorHash){
+        if(successorHash==null){outcome(callback);return;}
+        String hash=DeliveryIntent.hash(java.util.List.of("asep.vn-t16.successor-callback.v1",callback.bodyHash(),successorHash));
+        acknowledged("/internal/v1/delivery-outcomes",Map.of("callback",callback,"payloadHash",hash,"successorHash",successorHash));
+    }
     public ControlledReceipt start(ControlledStart body){return post("/internal/v1/controlled-admissions",body,ControlledReceipt.class);}
     public Lease claimControlled(UUID run){return post("/internal/v1/controlled-claim",Map.of("runId",run),Lease.class);}
     public void heartbeat(Lease lease){acknowledged("/internal/v1/controlled-heartbeat",lease);}

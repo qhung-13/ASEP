@@ -33,13 +33,19 @@ public final class TestProjectDeliveryCoordinator {
 
     private enum Step { PUSH, DRAFT_MR }
     private final JdbcTestProjectDeliveryLedger ledger;
-    private final TestProjectDeliveryGate gate;
-    private final TestProjectDeliveryPreparation preparation;
+    private final java.util.function.BiConsumer<TestProjectDeliveryRequest, Inspection> gate;
+    private final java.util.function.Function<TestProjectDeliveryRequest, Prepared> preparation;
     private final ReadPort reader;
     private final WritePort writer;
 
     public TestProjectDeliveryCoordinator(JdbcTestProjectDeliveryLedger ledger, TestProjectDeliveryGate gate,
             TestProjectDeliveryPreparation preparation, ReadPort reader, WritePort writer) {
+        this(ledger, gate::requireBeforeMutation, preparation::prepare, reader, writer);
+    }
+
+    TestProjectDeliveryCoordinator(JdbcTestProjectDeliveryLedger ledger,
+            java.util.function.BiConsumer<TestProjectDeliveryRequest, Inspection> gate,
+            java.util.function.Function<TestProjectDeliveryRequest, Prepared> preparation, ReadPort reader, WritePort writer) {
         this.ledger = Objects.requireNonNull(ledger);
         this.gate = Objects.requireNonNull(gate);
         this.preparation = Objects.requireNonNull(preparation);
@@ -57,7 +63,31 @@ public final class TestProjectDeliveryCoordinator {
     public TestProjectDeliveryRecord runOnce(TestProjectDeliveryRequest request) {
         Objects.requireNonNull(request);
         requireTrustedAdmission(request); // Never reserve operation/run identity for an unauthorized request.
-        TestProjectDeliveryRecord state = reconcile(ledger, reader, ledger.admit(request));
+        return sendEligibleSteps(request, reconcile(ledger, reader, ledger.admit(request)));
+    }
+
+    TestProjectDeliveryRecord runSuccessor(TestProjectDeliveryRequest original, PricingDeliverySuccessor successor,
+            JdbcPricingSuccessor authorization, java.time.Clock clock) {
+        var checkpoint = ledger.find(original.operationId());
+        if (!checkpoint.request().equals(original)) throw ProtectedDeliveryRuntime.denied();
+        successor.requireCheckpoint(checkpoint, clock);
+        requireTrustedAdmission(original);
+        // Treat a changed/incomplete initial observation as read-only. The
+        // persisted attempt is consumed only against the exact no-send checkpoint.
+        var observed = readOrUnavailable(reader, original);
+        if (!complete(observed) || observed.branch() != null || !observed.mergeRequests().isEmpty()
+                || !original.expectedTargetSha().equals(observed.targetHead())) {
+            return ledger.observe(checkpoint, observed).record();
+        }
+        authorization.start(successor);
+        var ready = ledger.observe(checkpoint, observed).record();
+        long expectedReadyRevision = checkpoint.mergeRequest() == State.PLANNED
+                ? checkpoint.revision() : checkpoint.revision() + 1;
+        if (ready.revision() != expectedReadyRevision || !eligibleForClaimPush(ready)) return ready;
+        return sendEligibleSteps(original, ready);
+    }
+
+    private TestProjectDeliveryRecord sendEligibleSteps(TestProjectDeliveryRequest request, TestProjectDeliveryRecord state) {
         if (eligibleForClaimPush(state)) {
             if (preSend(request, Step.PUSH) == null) return state;
             var claim = ledger.claimPush(state);
@@ -93,7 +123,7 @@ public final class TestProjectDeliveryCoordinator {
     }
 
     private TestProjectDeliveryRecord revalidateAfterSend(TestProjectDeliveryRequest request,TestProjectDeliveryRecord state) {
-        try { gate.requireBeforeMutation(request,inspectOrUnavailable(request));preparation.prepare(request);return state; }
+        try { gate.accept(request,inspectOrUnavailable(request));preparation.apply(request);return state; }
         catch(RuntimeException noLongerAuthorized) {
             // Preserve actual remote facts. A revocation/expiry/cancellation race
             // cannot be reported as clean completion, even when the POST succeeded.
@@ -120,8 +150,8 @@ public final class TestProjectDeliveryCoordinator {
 
     /** Fails closed before any admission INSERT, even if remote inventory looks harmless. */
     private void requireTrustedAdmission(TestProjectDeliveryRequest request) {
-        gate.requireBeforeMutation(request, inspectOrUnavailable(request));
-        preparation.prepare(request); // A caller-supplied seal/receipt reference is not evidence.
+        gate.accept(request, inspectOrUnavailable(request));
+        preparation.apply(request); // A caller-supplied seal/receipt reference is not evidence.
     }
 
     private Inspection inspectOrUnavailable(TestProjectDeliveryRequest request) {
@@ -160,8 +190,8 @@ public final class TestProjectDeliveryCoordinator {
      */
     private Prepared preSend(TestProjectDeliveryRequest request, Step step) {
         Inspection inspection = inspectOrUnavailable(request);
-        gate.requireBeforeMutation(request, inspection);
-        Prepared candidate = preparation.prepare(request);
+        gate.accept(request, inspection);
+        Prepared candidate = preparation.apply(request);
         Observation observed = readOrUnavailable(reader, request);
         if (!complete(observed) || !request.expectedTargetSha().equals(observed.targetHead())
                 || inspection == null || inspection.target() == null

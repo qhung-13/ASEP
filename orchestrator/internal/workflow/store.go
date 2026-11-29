@@ -183,7 +183,16 @@ func (s *Store) admitAt(ctx context.Context, c Admission, inventory *executionIn
 }
 
 func (s *Store) admitConfigured(ctx context.Context, c Admission, inventory *executionInventory, profile *syntheticProfile, initialStage, trigger string, slice *SliceLimits) (AdmissionReceipt, error) {
-	if !((initialStage == "INVESTIGATING" && trigger == "MANUAL") || (initialStage == "IMPLEMENTING" && trigger == "CONTROLLER_PROBE" && inventory == nil && profile == nil)) {
+	pricingLabel, issueID := pricingSubject(c.PolicyID)
+	heldIntake := initialStage == "ADMITTED" && trigger == "MANUAL" && inventory == nil && profile == nil && slice == nil &&
+		(c.CommandID == vnT16Command && c.PolicyID == vnT16Policy ||
+			c.CommandID != vnT16Command && pricingLabel != "" && c.ActorID == ControllerClaimant &&
+				c.SubjectKey == pricingLabel && (c.PolicyID != MvpPricingExecutionPolicy ||
+				c.JiraSiteID == "00000000-0000-4000-8000-000000001001" && c.JiraProjectID == "91002" && c.JiraIssueID == issueID &&
+					c.GitLabProjectID == "87786140" && c.TargetBranch == "main" && c.RepositoryBaseSHA == vnT16Base &&
+					c.ObservedTargetHeadSHA == vnT16Base && c.PolicyEpoch == 1 && c.BudgetLimit == 3))
+	if !heldIntake && (!((initialStage == "INVESTIGATING" && trigger == "MANUAL") || (initialStage == "IMPLEMENTING" && trigger == "CONTROLLER_PROBE" && inventory == nil && profile == nil)) ||
+		c.CommandID == vnT16Command || c.PolicyID == vnT16Policy || c.PolicyID == MvpPricingExecutionPolicy) {
 		return AdmissionReceipt{}, ErrDeliveryDenied
 	}
 
@@ -240,10 +249,13 @@ func (s *Store) admitConfigured(ctx context.Context, c Admission, inventory *exe
 			return AdmissionReceipt{}, ErrConflict
 		}
 	}
-	if trigger == "CONTROLLER_PROBE" || slice != nil {
+	if trigger == "CONTROLLER_PROBE" || slice != nil || heldIntake && pricingExecutionPolicy(c.PolicyID) {
 		expiry, denied := lockDeliveryPolicy(ctx, tx, c.PolicyID, c.PolicyEpoch)
 		var now time.Time
 		if denied != nil || tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now) != nil || !now.Before(expiry) {
+			return AdmissionReceipt{}, ErrDeliveryDenied
+		}
+		if c.PolicyID == MvpPricingExecutionPolicy && !expiry.After(now.Add(vnT16AdmissionHeadroom)) {
 			return AdmissionReceipt{}, ErrDeliveryDenied
 		}
 	}
@@ -261,6 +273,19 @@ func (s *Store) admitConfigured(ctx context.Context, c Admission, inventory *exe
 	if err != nil {
 		_ = tx.Rollback()
 		if isUnique(err) {
+			if heldIntake && c.PolicyID == vnT16Policy {
+				return s.lookupVnT16Admission(ctx, canonicalDigest)
+			}
+			if heldIntake {
+				var r AdmissionReceipt
+				var previous string
+				e := s.db.QueryRowContext(ctx, `SELECT run_id::text,command_payload_sha256 FROM orchestration.workflow_runs WHERE command_id=$1::uuid`, c.CommandID).Scan(&r.RunID, &previous)
+				if e != nil || previous != canonicalDigest {
+					return AdmissionReceipt{}, ErrConflict
+				}
+				r.Replayed = true
+				return r, nil
+			}
 			r, lookup := s.lookupConflictAt(ctx, c.CommandID, canonicalDigest, initialStage)
 			if lookup == nil && inventory != nil {
 				want := *inventory
@@ -276,6 +301,12 @@ func (s *Store) admitConfigured(ctx context.Context, c Admission, inventory *exe
 			return r, lookup
 		}
 		return AdmissionReceipt{}, fmt.Errorf("insert workflow run: %w", err)
+	}
+	if heldIntake {
+		if err := tx.Commit(); err != nil {
+			return AdmissionReceipt{}, err
+		}
+		return AdmissionReceipt{RunID: runID}, nil
 	}
 	if profile != nil {
 		if err := insertSyntheticProfile(ctx, tx, runID, c.PolicyEpoch, *profile); err != nil {
@@ -416,7 +447,7 @@ func (s *Store) ClaimForRun(ctx context.Context, runID, claimant string, leaseSe
 	defer tx.Rollback()
 	var state string
 	err = tx.QueryRowContext(ctx, `SELECT state FROM orchestration.workflow_runs
-        WHERE run_id=$1::uuid FOR SHARE`, runID).Scan(&state)
+        WHERE run_id=$1::uuid AND policy_id NOT IN ($2,$3,$4) FOR SHARE`, runID, vnT16Policy, VnT16ExecutionPolicy, MvpPricingExecutionPolicy).Scan(&state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TaskLease{}, ErrNoTask
 	}

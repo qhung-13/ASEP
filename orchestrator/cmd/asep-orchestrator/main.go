@@ -20,15 +20,65 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "asep48-") {
+		action := strings.TrimPrefix(os.Args[1], "asep48-")
+		var err error
+		if action == "serve-delivery" {
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+			defer stop()
+			err = deliveryapi.RunProtectedAsep48(ctx)
+		} else {
+			err = deliveryapi.RunAsep48(action)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "FIXTURE-48 protected action unavailable or denied")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 1 {
 		fmt.Println("ASEP Orchestrator bootstrap OK")
 		return
 	}
-	if len(os.Args) == 2 && os.Args[1] == "serve-delivery" {
+	if len(os.Args) == 2 && (os.Args[1] == "serve-delivery" || os.Args[1] == "serve-pricing-delivery") {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 		defer stop()
-		if err := deliveryapi.RunProtected(ctx); err != nil {
+		run := deliveryapi.RunProtected
+		if os.Args[1] == "serve-pricing-delivery" {
+			run = deliveryapi.RunProtectedPricing
+		}
+		if err := run(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, "protected delivery service unavailable")
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && (os.Args[1] == "pricing-review-status" || os.Args[1] == "pricing-review-authorize" ||
+		os.Args[1] == "pricing-successor-window" || os.Args[1] == "pricing-successor-replacement-window" ||
+		os.Args[1] == "pricing-successor-register") {
+		if err := deliveryapi.RunPricingContinuation(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "protected pricing continuation unavailable; query original status before any retry")
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && (os.Args[1] == "pricing-policy-window-status" || os.Args[1] == "pricing-policy-window-apply" || os.Args[1] == "pricing-policy-window-disable") {
+		if err := deliveryapi.RunPricingPolicyWindow(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "protected pricing policy-window unavailable; query policy/run status before any retry")
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && (os.Args[1] == "serve-vn-t16-execution" || os.Args[1] == "closeout-status" || os.Args[1] == "closeout-apply" || os.Args[1] == "execution-status" || os.Args[1] == "configure-verification" || os.Args[1] == "check-runtime") {
+		if err := deliveryapi.RunVnT16Recovery(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "protected VN-T16 recovery unavailable")
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "serve-vn-t16-intake" {
+		if err := deliveryapi.RunVnT16Intake(); err != nil {
+			fmt.Fprintln(os.Stderr, "protected VN-T16 admission unavailable")
 			os.Exit(1)
 		}
 		return

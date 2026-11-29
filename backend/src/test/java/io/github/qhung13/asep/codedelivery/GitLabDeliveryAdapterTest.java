@@ -79,8 +79,58 @@ class GitLabDeliveryAdapterTest {
             remote.incompleteMrs=false;remote.mrStatus=429;assertThrows(DeliveryException.class,()->adapter.createDraft(r,prepared));assertEquals(1,remote.creates.get());assertTrue(remote.mrs.isEmpty());
         }
     }
+    @Test void terminalFirstAndLastLinksRequireUnambiguousExactPagination() {
+        var origin = java.net.URI.create("https://gitlab.com");
+        String source = "test/vn-t14/00000000-0000-4000-8000-000000002004";
+        String link = "https://gitlab.com/api/v4/projects/87786140/merge_requests"
+                + "?id=87786140&order_by=created_at&page=1&per_page=100&scope=all&sort=desc"
+                + "&source_branch=test%2Fvn-t14%2F00000000-0000-4000-8000-000000002004"
+                + "&state=all&with_labels_details=false&with_merge_status_recheck=false";
+        String first = "<"+link+">; rel=\"first\"";
+        String last = "<"+link+">; rel=\"last\"";
+        String terminal = first+", "+last;
+        var headers = new java.util.HashMap<>(java.util.Map.of("X-Page",java.util.List.of("1"),
+                "X-Per-Page",java.util.List.of("100"),"X-Total",java.util.List.of("0"),
+                "X-Total-Pages",java.util.List.of("1"),"X-Next-Page",java.util.List.of("")));
+        headers.put("Link",java.util.List.of(terminal));
+        assertTrue(GitLabDeliveryAdapter.completeMrPage(0,headers,origin,source));
+        for (String invalid : java.util.List.of(first,terminal+", <"+link+">; rel=\"next\"",
+                terminal.replace("page=1&","page=2&"),terminal.replace("&state=all","&state=opened"),
+                terminal.replace("&state=all","&state=all&state=all"),
+                terminal.replace("gitlab.com","example.invalid"),terminal+", "+first)) {
+            headers.put("Link",java.util.List.of(invalid));
+            assertFalse(GitLabDeliveryAdapter.completeMrPage(0,headers,origin,source),invalid);
+        }
+        headers.put("Link",java.util.List.of(first,last));
+        headers.put("X-Next-Page",java.util.List.of("2"));
+        assertFalse(GitLabDeliveryAdapter.completeMrPage(0,headers,origin,source));
+        headers.remove("X-Next-Page");
+        assertFalse(GitLabDeliveryAdapter.completeMrPage(0,headers,origin,source));
+        headers.put("X-Next-Page",java.util.List.of(""));
+        headers.put("X-Prev-Page",java.util.List.of("1"));
+        assertFalse(GitLabDeliveryAdapter.completeMrPage(0,headers,origin,source));
+    }
     @Test void noLiveFactoryOrDangerousEndpointInOfflineTransport(){
         assertThrows(DeliveryException.class,()->DeliveryHttpTransport.offlineLoopback(java.net.URI.create("https://gitlab.com"),Duration.ofSeconds(1)));
         assertFalse(DeliveryHttpTransport.allowed("DELETE","/api/v4/projects/87786140/merge_requests/1"));assertFalse(DeliveryHttpTransport.allowed("POST","/api/v4/projects/42/merge_requests"));assertFalse(DeliveryHttpTransport.allowed("POST","/api/v4/projects/87786140/merge_requests/1/merge"));
+    }
+    @Test void finalSendReadsRunOnceAndLostMrResponseReconcilesWithoutAnotherMutation()throws Exception{
+        try(var remote=new NativeGitLabFixture(directory.resolve("remote"));var http=DeliveryHttpTransport.offlineLoopback(remote.origin(),Duration.ofSeconds(2))){
+            var objects=candidate(remote);var r=objects.request();var effects=new ArrayList<TestProjectRemoteReconciliation.MergeRequest>();
+            var sends=new ArrayList<io.github.qhung13.asep.integration.VnT16DeliveryFreshness.Step>();
+            Path faults=Files.createDirectory(directory.resolve("faults"),java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            long uid=((Number)Files.getAttribute(faults,"unix:uid")).longValue();
+            var controls=new PricingDeliveryControls(r,sends::add,faults,true,uid);
+            var adapter=new GitLabDeliveryAdapter(http,http,objects,(project,target)->null,(request,step)->{},effects::add,controls);
+            var prepared=new Prepared(r,render(r));adapter.push(r,prepared);
+            assertThrows(DeliveryException.class,()->adapter.createDraft(r,prepared));assertEquals(0,effects.size());
+            assertThrows(DeliveryException.class,()->adapter.read(r));
+            assertTrue(Files.isRegularFile(faults.resolve(r.operationId()+"/mr-response-withheld.json")));
+            assertTrue(Files.isRegularFile(faults.resolve(r.operationId()+"/immediate-observation-withheld.json")));
+            var reader=new GitLabDeliveryAdapter(http,http,objects,(project,target)->null,(request,step)->{fail("recovery sent a write");},effects::add);
+            for(int i=0;i<2;i++)assertEquals(r.candidateCommitSha(),reader.read(r).mergeRequests().getFirst().head());
+            assertEquals(java.util.List.of(io.github.qhung13.asep.integration.VnT16DeliveryFreshness.Step.PUSH,io.github.qhung13.asep.integration.VnT16DeliveryFreshness.Step.DRAFT),sends);
+            assertEquals(1,remote.pushes.get());assertEquals(1,remote.creates.get());assertEquals(0,remote.forbidden.get());assertEquals(remote.baseSha,remote.head("main"));
+        }
     }
 }

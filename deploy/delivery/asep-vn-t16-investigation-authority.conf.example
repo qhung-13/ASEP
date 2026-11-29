@@ -1,0 +1,2 @@
+[Service]
+EnvironmentFile=/etc/asep/vn-t16/investigation.env

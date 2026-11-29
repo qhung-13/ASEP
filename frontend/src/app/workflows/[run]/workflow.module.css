@@ -1,0 +1,30 @@
+.page {
+  max-width: 64rem;
+  margin: 3rem auto;
+  padding: 0 1.5rem;
+  color: #172637;
+  font-family: system-ui, sans-serif;
+}
+.identity {
+  display: grid;
+  grid-template-columns: minmax(8rem, auto) 1fr;
+  gap: .5rem 1rem;
+}
+.identity dt { color: #435364; }
+.identity dd { margin: 0; overflow-wrap: anywhere; }
+.outcomes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 1rem;
+  margin-top: 2rem;
+}
+.outcomes article {
+  border: 1px solid #cfdae4;
+  border-radius: .6rem;
+  padding: 1rem;
+}
+.outcomes h2 { margin: 0; font-size: 1rem; }
+.outcomes time { overflow-wrap: anywhere; }
+@media (max-width: 35rem) {
+  .identity { grid-template-columns: 1fr; }
+}

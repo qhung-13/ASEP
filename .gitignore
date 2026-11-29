@@ -43,3 +43,6 @@ graphify-out/
 
 # Preserved VN-T14 host preparation, captures and rehearsal history (local only)
 /deploy/delivery/prepared-2026-11-02/
+
+# VN-T16 workstation deployment and recovery bundles (local only)
+/deploy/delivery/vn-t16/

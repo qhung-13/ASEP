@@ -1,0 +1,37 @@
+[Unit]
+Description=ASEP VN-T16 approved FIXTURE-47 admission
+Requires=asep-vn-t16-admission.socket
+After=asep-vn-t16-admission.socket network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+SupplementaryGroups=asep-vn-t16-admit
+LoadCredential=jira-read.token:/etc/asep/vn-t16/jira-read.token
+RuntimeDirectory=asep-vn-t16-live-intake
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+StateDirectory=asep-vn-t16-live-intake
+StateDirectoryMode=0700
+RuntimeMaxSec=45s
+Restart=no
+KillMode=control-group
+TimeoutStopSec=5s
+UMask=0077
+LimitCORE=0
+MemorySwapMax=0
+MemoryMax=2G
+TasksMax=64
+CPUQuota=200%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+InaccessiblePaths=/tmp /var/tmp /dev/shm
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+StandardOutput=null
+StandardError=journal
+WorkingDirectory=/opt/asep/vn-t16-live
+ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -XX:-HeapDumpOnOutOfMemoryError -XX:-UsePerfData -XX:+DisableAttachMechanism -Djava.io.tmpdir=%t/asep-vn-t16-live-intake -Dloader.main=io.github.qhung13.asep.integration.internal.jira.VnT16IntakeCredentialCheck -cp /opt/asep/vn-t16-live/asep-backend.jar org.springframework.boot.loader.launch.PropertiesLauncher live-admission
+ExecStopPost=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -XX:-HeapDumpOnOutOfMemoryError -XX:-UsePerfData -XX:+DisableAttachMechanism -Djava.io.tmpdir=%t/asep-vn-t16-live-intake -Dloader.main=io.github.qhung13.asep.integration.internal.jira.VnT16IntakeCredentialCheck -cp /opt/asep/vn-t16-live/asep-backend.jar org.springframework.boot.loader.launch.PropertiesLauncher retire-failed-admission

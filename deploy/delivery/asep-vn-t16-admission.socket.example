@@ -1,0 +1,11 @@
+[Unit]
+Description=ASEP VN-T16 protected local workflow admission
+
+[Socket]
+ListenStream=/run/asep-vn-t16-admission.sock
+Accept=yes
+SocketUser=root
+SocketGroup=asep-vn-t16-admit
+SocketMode=0660
+RemoveOnStop=yes
+MaxConnections=4

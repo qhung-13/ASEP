@@ -68,13 +68,14 @@ python3 - "$private_dir" <<'PY'
 from pathlib import Path
 import secrets,sys
 p=Path(sys.argv[1])
-for name in ('admin','migration','runtime','issuer','nonce'):
+for name in ('admin','migration','runtime','issuer','observer','nonce'):
     (p/name).write_text(secrets.token_hex(32)+'\n')
 PY
 read -r admin_password < "$private_dir/admin"
 read -r migration_password < "$private_dir/migration"
 read -r runtime_password < "$private_dir/runtime"
 read -r issuer_password < "$private_dir/issuer"
+read -r observer_password < "$private_dir/observer"
 read -r nonce < "$private_dir/nonce"
 printf 'POSTGRES_USER=postgres\nPOSTGRES_DB=%s\nPOSTGRES_PASSWORD=%s\n' "$database" "$admin_password" > "$private_dir/postgres.env"
 phase='owned disposable PostgreSQL'
@@ -96,6 +97,7 @@ docker_cmd exec -i "$postgres_id" psql -X -v ON_ERROR_STOP=1 -q -U postgres -d "
 CREATE ROLE asep_delivery_migrator LOGIN PASSWORD '${migration_password}';
 CREATE ROLE asep_delivery_runtime LOGIN PASSWORD '${runtime_password}';
 CREATE ROLE asep_delivery_issuer LOGIN PASSWORD '${issuer_password}';
+CREATE ROLE asep_delivery_observer LOGIN PASSWORD '${observer_password}';
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA code_delivery AUTHORIZATION asep_delivery_migrator;
 CREATE SCHEMA orchestration AUTHORIZATION postgres;
@@ -110,7 +112,7 @@ GRANT SELECT ON asep_delivery_test_proof.instance TO asep_delivery_runtime;
 SQL
 printf 'FLYWAY_URL=jdbc:postgresql://127.0.0.1:%s/%s\nFLYWAY_USER=asep_delivery_migrator\nFLYWAY_PASSWORD=%s\nFLYWAY_SCHEMAS=code_delivery\nFLYWAY_DEFAULT_SCHEMA=code_delivery\nFLYWAY_BASELINE_ON_MIGRATE=false\n' \
   "$port" "$database" "$migration_password" > "$private_dir/flyway.env"
-phase='Java-owned V1-V7 migrations'
+phase='Java-owned V1-V9 migrations'
 for resource in flyway flyway_validate; do
   docker_cmd create --cidfile "$private_dir/$resource.cid" --label "$label=$run_id" \
     --network host --env-file "$private_dir/flyway.env" -v "$PWD/db/migrations:/flyway/sql:ro" \
@@ -120,8 +122,13 @@ for resource in flyway flyway_validate; do
   [[ "$(docker_cmd inspect --format '{{.State.ExitCode}}' "$cid")" == 0 ]]
 done
 history="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c "SELECT string_agg(version,',' ORDER BY installed_rank) FROM code_delivery.flyway_schema_history WHERE success")"
-[[ "$history" == 1,2,3,4,5,6,7 ]]
-echo "VN-T13/VN-T14 V1-V7 migrate + repeat/validate PASS (run $run_id)"
+[[ "$history" == 1,2,3,4,5,6,7,8,9 ]]
+echo "Java delivery V1-V9 migrate + repeat/validate PASS (run $run_id)"
+docker_cmd exec -i "$postgres_id" psql -X -v ON_ERROR_STOP=1 -q -U postgres -d "$database" \
+  > "$private_dir/observer-acl.log" 2>&1 <<'SQL'
+GRANT USAGE ON SCHEMA code_delivery, asep_delivery_test_proof TO asep_delivery_observer;
+GRANT SELECT ON code_delivery.workflow_delivery_observation, asep_delivery_test_proof.instance TO asep_delivery_observer;
+SQL
 export ASEP_DELIVERY_DISPOSABLE=true ASEP_DELIVERY_DB_USER=asep_delivery_runtime
 export ASEP_DELIVERY_JDBC_URL="jdbc:postgresql://127.0.0.1:$port/$database"
 export ASEP_DELIVERY_DB_PASSWORD="$runtime_password" ASEP_DELIVERY_NONCE="$nonce"
@@ -130,6 +137,9 @@ if [[ "${ASEP_VN_T13_MAVEN_OFFLINE:-false}" == true ]]; then maven_options+=(--o
 phase='VN-T13 fake delivery + VN-T14 ledger, synthetic recovery and coordinator tests'
 run_bounded 180 ./mvnw "${maven_options[@]}" -Dasep.delivery.postgres=true \
   -Dtest=CodeDeliveryContractTest,CodeDeliveryPostgresTest,TestProjectDeliverySchemaPostgresTest,TestProjectDeliveryLedgerPostgresTest,TestProjectSyntheticFlowPostgresTest,TestProjectDeliveryCoordinatorPostgresTest,OwnerGrantSchemaPostgresTest test
+phase='workflow dashboard ledger view and observer role separation'
+ASEP_DELIVERY_TEST_OBSERVER_PASSWORD="$observer_password" \
+  run_bounded 90 ./mvnw "${maven_options[@]}" -Dasep.delivery.postgres=true -Dtest=WorkflowDashboardViewPostgresTest test
 phase='issuer-only owner grant integration tests'
 ASEP_DELIVERY_TEST_ISSUER_PASSWORD="$issuer_password" \
 ASEP_DELIVERY_TEST_MIGRATION_PASSWORD="$migration_password" \
@@ -140,7 +150,7 @@ ASEP_DELIVERY_TEST_MIGRATION_PASSWORD="$migration_password" \
 phase='offline native Git writer and durable inbox/outcome integration'
 ASEP_DELIVERY_TEST_ISSUER_PASSWORD="$issuer_password" \
  run_bounded 180 ./mvnw "${maven_options[@]}" -Dasep.delivery.postgres=true \
- -Dtest=DeliveryWriterPostgresTest,ProtectedDeliveryExecutorPostgresTest test
+ -Dtest=DeliveryWriterPostgresTest,ProtectedDeliveryExecutorPostgresTest,PricingSuccessorPostgresTest test
 python3 - <<'PYWRITER'
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -149,10 +159,30 @@ assert int(r.get('tests','0'))==11
 assert all(int(r.get(k,'0'))==0 for k in ('errors','failures','skipped'))
 print('Native Git/API writer + actual JDBC/coordinator/inbox/callback tests: 11/11 PASS')
 r=ET.parse(Path('target/surefire-reports/TEST-io.github.qhung13.asep.codedelivery.ProtectedDeliveryExecutorPostgresTest.xml')).getroot()
-assert int(r.get('tests','0'))==13
+assert int(r.get('tests','0'))==17
 assert all(int(r.get(k,'0'))==0 for k in ('errors','failures','skipped'))
-print('Protected delivery assembly + enrollment/credential/recovery tests: 13/13 PASS')
+print('Protected delivery assembly + enrollment/credential/recovery tests: 17/17 PASS')
+r=ET.parse(Path('target/surefire-reports/TEST-io.github.qhung13.asep.codedelivery.PricingSuccessorPostgresTest.xml')).getroot()
+assert int(r.get('tests','0'))==8
+assert all(int(r.get(k,'0'))==0 for k in ('errors','failures','skipped'))
+print('Pricing successor approval + no-send checkpoint + lost-response tests: 8/8 PASS')
 PYWRITER
+
+if [[ "${ASEP_VN_T17_RESTORE:-false}" == true ]]; then
+  phase='RF-18 owned backup/restore and reconciliation'
+  ASEP_DELIVERY_TEST_CONTAINER_ID="$postgres_id" ASEP_DELIVERY_TEST_ISSUER_PASSWORD="$issuer_password" \
+    run_bounded 180 ./mvnw "${maven_options[@]}" -Dasep.delivery.postgres=true \
+    -Dasep.delivery.restore=true -Dtest=TestProjectRestorePostgresTest test
+  python3 - <<'PYRESTORE'
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+report = ET.parse(Path('target/surefire-reports/TEST-io.github.qhung13.asep.codedelivery.TestProjectRestorePostgresTest.xml')).getroot()
+assert int(report.get('tests', '0')) == 1
+assert all(int(report.get(key, '0')) == 0 for key in ('errors', 'failures', 'skipped'))
+print('RF-18 owned PostgreSQL restore, no-send freeze and read-only reconciliation PASS')
+PYRESTORE
+fi
 
 phase='issuer integration test discovery audit'
 python3 - <<'PYAUDIT'

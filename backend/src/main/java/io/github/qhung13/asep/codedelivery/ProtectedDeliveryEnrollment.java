@@ -36,7 +36,12 @@ final class ProtectedDeliveryEnrollment {
     // uses the root-anchored constructor above, never request-selected records.
     ProtectedDeliveryEnrollment(Records records,Clock clock){this.records=java.util.Objects.requireNonNull(records);this.clock=clock;}
     Permit require(TestProjectDeliveryRequest request){
-        var permit=JdbcDeliveryLedger.JSON.readValue(records.read(request.operationId()+".json",16384),Permit.class);
+        return require(request,null);
+    }
+    Permit require(TestProjectDeliveryRequest request,String expectedSha256){
+        byte[] permitBytes=records.read(request.operationId()+".json",16384);
+        if(expectedSha256!=null&&!expectedSha256.equals(ControllerEvidenceStore.digest(permitBytes)))throw denied();
+        var permit=JdbcDeliveryLedger.JSON.readValue(permitBytes,Permit.class);
         validate(permit,request,clock.instant());
         for(var fact:permit.facts().entrySet()){
             byte[] bytes=records.read("evidence/"+fact.getValue().evidenceSha256()+".json",65536);

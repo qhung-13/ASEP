@@ -38,9 +38,13 @@ final class GitReceivePack {
         try{
             var output=new ByteArrayOutputStream();
             output.writeBytes(packet("0".repeat(40)+" "+r.candidateCommitSha()+" refs/heads/"+r.sourceBranch()+"\0report-status\n"));output.writeBytes("0000".getBytes(StandardCharsets.US_ASCII));
-            var pack=new ByteArrayOutputStream();pack.writeBytes("PACK".getBytes(StandardCharsets.US_ASCII));pack.writeBytes(ByteBuffer.allocate(8).putInt(2).putInt(3).array());
-            String blob=gitId(ObjectType.BLOB,probeContent(r.operationId()));
-            add(pack,ObjectType.COMMIT,r.candidateCommitSha(),store,8192);add(pack,ObjectType.TREE,r.candidateTreeSha(),store,1048576);add(pack,ObjectType.BLOB,blob,store,256);
+            boolean pricing=PricingDeliveryProfile.selected(r);
+            var shape=pricing?PricingDeliveryProfile.inspect(r,store):null;
+            var pack=new ByteArrayOutputStream();pack.writeBytes("PACK".getBytes(StandardCharsets.US_ASCII));pack.writeBytes(ByteBuffer.allocate(8).putInt(2).putInt(pricing?4:3).array());
+            String blob=pricing?shape.blob():gitId(ObjectType.BLOB,probeContent(r.operationId()));
+            add(pack,ObjectType.COMMIT,r.candidateCommitSha(),store,8192);add(pack,ObjectType.TREE,r.candidateTreeSha(),store,1048576);
+            if(pricing)add(pack,ObjectType.TREE,shape.sourceTree(),store,1048576);
+            add(pack,ObjectType.BLOB,blob,store,pricing?4096:256);
             byte[] data=pack.toByteArray();output.writeBytes(data);output.writeBytes(MessageDigest.getInstance("SHA-1").digest(data));return output.toByteArray();
         }catch(Exception unavailable){throw invalid();}
     }

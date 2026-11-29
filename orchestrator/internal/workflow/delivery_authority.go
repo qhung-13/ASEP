@@ -110,14 +110,15 @@ type deliveryReview struct {
 	hash, run, producer, review, task, claimant, policy string
 	epoch, version, lease                               int64
 	expires                                             time.Time
+	continuation                                        []byte
 	revoked                                             sql.NullTime
 }
 
 func readDeliveryReview(ctx context.Context, tx *sql.Tx, id string) (deliveryReview, error) {
 	var e deliveryReview
 	var body []byte
-	err := tx.QueryRowContext(ctx, `SELECT run_id::text,producer_attempt_id::text,review_attempt_id::text,task_id::text,claimant_id,lease_epoch,expected_run_version,policy_id,policy_epoch,request_hash,request_json,expires_at,revoked_at
-        FROM orchestration.delivery_review_evidence WHERE evidence_id=$1::uuid FOR SHARE`, id).Scan(&e.run, &e.producer, &e.review, &e.task, &e.claimant, &e.lease, &e.version, &e.policy, &e.epoch, &e.hash, &body, &e.expires, &e.revoked)
+	err := tx.QueryRowContext(ctx, `SELECT run_id::text,producer_attempt_id::text,review_attempt_id::text,task_id::text,claimant_id,lease_epoch,expected_run_version,policy_id,policy_epoch,request_hash,request_json,expires_at,revoked_at,NULLIF(to_jsonb(e)->'continuation_json','null'::jsonb)
+        FROM orchestration.delivery_review_evidence e WHERE evidence_id=$1::uuid FOR SHARE`, id).Scan(&e.run, &e.producer, &e.review, &e.task, &e.claimant, &e.lease, &e.version, &e.policy, &e.epoch, &e.hash, &body, &e.expires, &e.revoked, &e.continuation)
 	if err != nil {
 		return e, ErrDeliveryDenied
 	}
@@ -128,6 +129,25 @@ func readDeliveryReview(ctx context.Context, tx *sql.Tx, id string) (deliveryRev
 	hash, err := e.request.Hash()
 	if err != nil || hash != e.hash || e.request.RunID != e.run || e.request.AttemptID != e.producer || e.request.RunVersion != e.version+1 || e.request.PolicyID != e.policy || e.request.PolicyEpoch != e.epoch {
 		return e, ErrDeliveryDenied
+	}
+	if len(e.continuation) > 0 {
+		var proof PricingContinuationProof
+		if json.Unmarshal(e.continuation, &proof) != nil || proof.Request != e.request {
+			return e, ErrDeliveryDenied
+		}
+		var oldJSON []byte
+		var revoked sql.NullTime
+		var now time.Time
+		if tx.QueryRowContext(ctx, `SELECT c.request_json,c.revoked_at,clock_timestamp() FROM orchestration.controlled_candidate_evidence c
+         JOIN orchestration.workflow_runs r ON r.run_id=c.run_id AND r.source_fingerprint_sha256=c.request_json->>'sourceFingerprint'
+         AND r.repository_base_sha=c.request_json->>'baseSha'
+         WHERE c.evidence_id=$1::uuid AND c.run_id=$2::uuid FOR SHARE OF c`, proof.HistoricalEvidenceID, e.run).Scan(&oldJSON, &revoked, &now) != nil || revoked.Valid {
+			return e, ErrDeliveryDenied
+		}
+		var old VnT16Candidate
+		if json.Unmarshal(oldJSON, &old) != nil || !e.expires.After(now) || validatePricingProof(proof, old, now) != nil {
+			return e, ErrDeliveryDenied
+		}
 	}
 	return e, nil
 }
@@ -276,6 +296,7 @@ func (s *Store) CurrentDeliveryAuthority(ctx context.Context, operation, run, pr
         JOIN orchestration.workflow_runs r ON r.run_id=a.run_id
         JOIN orchestration.delivery_policies p ON p.policy_id=r.policy_id
         LEFT JOIN orchestration.controlled_candidate_evidence c ON c.evidence_id=e.evidence_id
+        LEFT JOIN orchestration.controlled_candidate_evidence h ON h.evidence_id=(to_jsonb(e)->'continuation_json'->>'historicalEvidenceId')::uuid
         JOIN orchestration.stage_attempts d ON d.attempt_id=a.delivery_attempt_id AND d.run_id=r.run_id
         WHERE a.operation_id=$1::uuid AND a.run_id=$2::uuid AND e.producer_attempt_id=$3::uuid
           AND e.run_id=a.run_id AND e.request_hash=a.request_hash
@@ -283,6 +304,10 @@ func (s *Store) CurrentDeliveryAuthority(ctx context.Context, operation, run, pr
           AND r.policy_id=e.policy_id AND r.policy_epoch=e.policy_epoch AND p.policy_epoch=r.policy_epoch
           AND p.enabled AND p.expires_at>clock_timestamp() AND e.expires_at>clock_timestamp() AND e.revoked_at IS NULL
           AND (c.evidence_id IS NULL OR c.revoked_at IS NULL AND c.expires_at>clock_timestamp())
+          AND (NULLIF(to_jsonb(e)->'continuation_json','null'::jsonb) IS NULL OR h.evidence_id IS NOT NULL AND h.revoked_at IS NULL
+            AND h.run_id=r.run_id AND h.request_json->>'sourceFingerprint'=r.source_fingerprint_sha256
+            AND h.request_json->>'commitSha'=e.request_json->>'candidateCommitSha'
+            AND h.request_json->>'treeSha'=e.request_json->>'candidateTreeSha')
           AND d.stage='DELIVERY_PENDING' AND d.state='PENDING'
           AND r.gitlab_project_id='87786140' AND r.target_branch='main'`, operation, run, producer).Scan(&body, &result.AuthorizedRequestHash, &result.RunVersion, &result.State, &result.PolicyID, &result.PolicyEpoch, &result.ProjectID, &result.TargetBranch, &result.BaseSHA, &result.TargetHeadSHA, &result.ValidUntil)
 	if err != nil {

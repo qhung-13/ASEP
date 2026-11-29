@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.logging.Logger;
 import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
+import io.github.qhung13.asep.integration.Asep48Scope;
 
 /** Installed single-host service capability, never a Spring bean or agent API.
  * No environment overrides, credential discovery, development endpoint fallback,
@@ -32,23 +33,36 @@ final class ProtectedDeliveryRuntime {
         Path readCredential,Path writeCredential,Path enrollmentRoot,boolean liveWritesEnabled) {
         TestProjectDeliveryPreparation.Profile profile(){return new TestProjectDeliveryPreparation.Profile(profileSha256,harnessSha256,imageSha256,minimumTests,Duration.ofSeconds(maximumReceiptAgeSeconds));}
     }
-    static Settings authenticate(String role){
+    static Settings authenticate(String role){return authenticate(role,false,Path.of("/etc/asep"),JAR);}
+    static Settings authenticatePricing(String role){return authenticate(role,true,Path.of("/etc/asep/vn-t16-continuation"),Path.of("/opt/asep/vn-t16-continuation/asep-backend.jar"));}
+    static Settings authenticateAsep48(){
+        var c=authenticate("delivery-executor",true,Asep48Scope.CONFIG,Asep48Scope.INSTALL.resolve("asep-backend.jar"));
+        if(c.serviceUid()!=991||c.controllerUid()!=993||c.operatorUid()!=992||c.agentUid()!=994||c.orchestratorUid()!=990
+                ||!c.goOrigin().equals(Asep48DeliveryCommand.GO_ORIGIN)
+                ||!c.databaseUrl().equals("jdbc:postgresql://127.0.0.1:55433/asep")
+                ||!c.evidenceRoot().equals(Asep48DeliveryCommand.EVIDENCE)||!c.enrollmentRoot().equals(Asep48DeliveryCommand.ENROLLMENT)
+                ||!c.readCredential().equals(Asep48DeliveryCommand.CREDENTIALS.resolve("gitlab-read.credential"))
+                ||!c.writeCredential().equals(Asep48DeliveryCommand.CREDENTIALS.resolve("gitlab-write.credential")))throw denied();
+        return c;
+    }
+    private static Settings authenticate(String role,boolean pricing,Path configRoot,Path jar){
         try{
             if(!Set.of("candidate-controller","delivery-executor").contains(role))throw denied();
-            Path config=Path.of("/etc/asep/"+role+".json");ProtectedOperatorFiles.hierarchy(config.getParent(),0);
+            Path config=configRoot.resolve(role+".json");ProtectedOperatorFiles.hierarchy(config.getParent(),0);
             var c=JdbcDeliveryLedger.JSON.readValue(ProtectedOperatorFiles.read(config.getParent(),config,0,16384,false),Settings.class);
-            validate(c,role);
+            validate(c,role,pricing);
             String status=Files.readString(Path.of("/proc/self/status"));
             if(!RestrictedOperatorRuntime.uidsMatch(status,c.serviceUid(),c.agentUid()))throw denied();
             String location=DeliveryRuntimeCommand.class.getProtectionDomain().getCodeSource().getLocation().toExternalForm();
-            if(!location.equals("jar:nested:"+JAR+"/!BOOT-INF/classes/!/")&&!location.equals(JAR.toUri().toString()))throw denied();
-            ProtectedOperatorFiles.hierarchy(JAR.getParent(),0);
-            if(!ControllerEvidenceStore.digest(ProtectedOperatorFiles.read(JAR.getParent(),JAR,0,134217728,false)).equals(c.installedJarSha256()))throw denied();
+            if(!location.equals("jar:nested:"+jar+"/!BOOT-INF/classes/!/")&&!location.equals(jar.toUri().toString()))throw denied();
+            ProtectedOperatorFiles.hierarchy(jar.getParent(),0);
+            if(!ControllerEvidenceStore.digest(ProtectedOperatorFiles.read(jar.getParent(),jar,0,134217728,false)).equals(c.installedJarSha256()))throw denied();
             ProtectedOperatorFiles.hierarchy(c.evidenceRoot(),c.controllerUid());
             c.profile();return c;
         }catch(Exception invalid){throw denied();}
     }
-    static void validate(Settings c,String role){
+    static void validate(Settings c,String role){validate(c,role,false);}
+    static void validate(Settings c,String role,boolean pricing){
         if(c==null||!role.equals(c.role())||c.installedJarSha256()==null||!c.installedJarSha256().matches("[0-9a-f]{64}")
             ||c.goOrigin()==null||!c.goOrigin().matches("https://127\\.0\\.0\\.1:[1-9][0-9]{0,4}")||c.goServerCertificateSha256()==null||!c.goServerCertificateSha256().matches("[0-9a-f]{64}"))throw denied();
         if(URI.create(c.goOrigin()).getPort()>65535)throw denied();
@@ -56,13 +70,13 @@ final class ProtectedDeliveryRuntime {
         if(c.minimumTests()<2||c.maximumReceiptAgeSeconds()<1||c.maximumReceiptAgeSeconds()>3600)throw denied();
         if(c.serviceUid()!=(role.equals("candidate-controller")?c.controllerUid():c.executorUid()))throw denied();
         for(Path path:new Path[]{c.clientCertificate(),c.clientKey(),c.authorityCa(),c.evidenceRoot()})absolute(path);
-        if(role.equals("candidate-controller")){absolute(c.baseObjectsRoot());absolute(c.verifierJobsRoot());if(!c.installedJarSha256().equals(c.harnessSha256()))throw denied();if(c.liveWritesEnabled()||c.databasePassword()!=null||c.readCredential()!=null||c.writeCredential()!=null)throw denied();}
+        if(role.equals("candidate-controller")){absolute(c.baseObjectsRoot());absolute(c.verifierJobsRoot());if(!pricing&&!c.installedJarSha256().equals(c.harnessSha256()))throw denied();if(c.liveWritesEnabled()||c.databasePassword()!=null||c.readCredential()!=null||c.writeCredential()!=null)throw denied();}
         else {
             for(Path path:new Path[]{c.databasePassword(),c.databaseCa(),c.readCredential(),c.writeCredential(),c.enrollmentRoot()})absolute(path);
             if(c.databaseUrl()==null||!c.databaseUrl().matches("jdbc:postgresql://127\\.0\\.0\\.1:[1-9][0-9]{0,4}/[a-z][a-z0-9_]{0,62}"))throw denied();
             if(c.readCredential().equals(c.writeCredential()))throw denied();
         }
-        c.profile();
+        c.profile();if(pricing)PricingDeliveryProfile.require(c.profile());
     }
     private static void absolute(Path path){if(path==null||!path.isAbsolute()||!path.normalize().equals(path))throw denied();}
     static byte[] file(Path path,long uid,int limit,boolean secret){ProtectedOperatorFiles.hierarchy(path.getParent(),uid);return ProtectedOperatorFiles.read(path.getParent(),path,uid,limit,secret);}

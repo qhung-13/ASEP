@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Properties;
 import java.util.Set;
+import io.github.qhung13.asep.integration.Asep48Scope;
 
 /** Fixed root-controlled Linux deployment boundary, not a request-supplied identity provider.
  * The CLI must be installed separately from the agent-writable repository. No alternate
@@ -19,10 +20,18 @@ final class RestrictedOperatorRuntime {
     record Policy(long operatorUid,long agentUid,String databaseLogin,String databaseUrl,Path passwordFile,Path databaseCa,
             Path evidenceRoot,long evidenceUid,TestProjectDeliveryPreparation.Profile profile) {}
     private RestrictedOperatorRuntime() {}
-    static Policy authenticate() {
+    static Policy authenticate() {return authenticate(CONFIG,JAR,false);}
+    static Policy authenticatePricing() {return authenticate(Path.of("/etc/asep/vn-t16-continuation/operator.properties"),Path.of("/opt/asep/vn-t16-continuation/asep-backend.jar"),true);}
+    static Policy authenticateAsep48(){
+        var p=authenticate(Asep48Scope.CONFIG.resolve("operator.properties"),Asep48Scope.INSTALL.resolve("asep-backend.jar"),true);
+        if(p.operatorUid()!=992||p.agentUid()!=994||p.evidenceUid()!=993||!p.databaseLogin().equals("asep_owner_fixture")
+                ||!p.databaseUrl().equals("jdbc:postgresql://127.0.0.1:55433/asep")||!p.evidenceRoot().equals(Asep48DeliveryCommand.EVIDENCE))throw denied();
+        return p;
+    }
+    private static Policy authenticate(Path config,Path jarPath,boolean pricing) {
         try {
-            ProtectedOperatorFiles.hierarchy(CONFIG.getParent(),0);
-            byte[] data=ProtectedOperatorFiles.read(CONFIG.getParent(),CONFIG,0,8192,false);
+            ProtectedOperatorFiles.hierarchy(config.getParent(),0);
+            byte[] data=ProtectedOperatorFiles.read(config.getParent(),config,0,8192,false);
             var properties=new Properties();
             try (var input=new java.io.StringReader(new String(data,StandardCharsets.UTF_8))) { properties.load(input); }
             var allowed=Set.of("operator_uid","agent_uid","database_login","database_url","password_file","database_ca",
@@ -32,11 +41,11 @@ final class RestrictedOperatorRuntime {
             byte[] status;
             try (var stream=Files.newInputStream(Path.of("/proc/self/status"))) { status=stream.readNBytes(8193); }
             if (status.length>8192 || !uidsMatch(new String(status,StandardCharsets.US_ASCII),operator,agent) || controller<0 || controller==agent) throw denied();
-            ProtectedOperatorFiles.hierarchy(JAR.getParent(),0);
+            ProtectedOperatorFiles.hierarchy(jarPath.getParent(),0);
             String location=OwnerApprovalCommand.class.getProtectionDomain().getCodeSource().getLocation().toExternalForm();
-            if (!installedLocation(location)) throw denied();
+            if (!installedLocation(location,jarPath)) throw denied();
             // Root-owned installed bytes; dependencies are nested inside this exact reviewed artifact.
-            byte[] jar=ProtectedOperatorFiles.read(JAR.getParent(),JAR,0,134217728,false);
+            byte[] jar=ProtectedOperatorFiles.read(jarPath.getParent(),jarPath,0,134217728,false);
             String digest=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(jar));
             if (!digest.equals(properties.getProperty("installed_jar_sha256"))) throw denied();
             String login=properties.getProperty("database_login"), url=properties.getProperty("database_url");
@@ -49,6 +58,7 @@ final class RestrictedOperatorRuntime {
             ProtectedOperatorFiles.hierarchy(evidence,controller);
             var profile=new TestProjectDeliveryPreparation.Profile(properties.getProperty("profile_sha256"),properties.getProperty("harness_sha256"),
                     properties.getProperty("image_sha256"),Integer.parseInt(properties.getProperty("minimum_tests")),Duration.ofSeconds(Long.parseLong(properties.getProperty("maximum_receipt_age_seconds"))));
+            if(pricing)PricingDeliveryProfile.require(profile);
             return new Policy(operator,agent,login,url,password,ca,evidence,controller,profile);
         } catch (Exception unavailable) { throw denied(); }
     }
@@ -61,11 +71,12 @@ final class RestrictedOperatorRuntime {
         try { for(String id:ids) if(Long.parseLong(id)!=operator) return false; return true; }
         catch (NumberFormatException malformed) { return false; }
     }
-    static boolean installedLocation(String location) {
-        if (location.equals("jar:nested:"+JAR+"/!BOOT-INF/classes/!/")) return true;
+    static boolean installedLocation(String location) {return installedLocation(location,JAR);}
+    private static boolean installedLocation(String location,Path jarPath) {
+        if (location.equals("jar:nested:"+jarPath+"/!BOOT-INF/classes/!/")) return true;
         try {
             var uri=java.net.URI.create(location);
-            return "file".equals(uri.getScheme()) && uri.getRawQuery()==null && uri.getRawFragment()==null && Path.of(uri).equals(JAR);
+            return "file".equals(uri.getScheme()) && uri.getRawQuery()==null && uri.getRawFragment()==null && Path.of(uri).equals(jarPath);
         } catch (RuntimeException invalid) { return false; }
     }
     private static Path absolute(Properties properties,String name) {

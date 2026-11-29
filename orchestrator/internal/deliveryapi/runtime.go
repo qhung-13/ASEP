@@ -88,8 +88,11 @@ func hashMatches(bytes []byte, expected string) bool {
 	return len(expected) == 64 && hex.EncodeToString(digest[:]) == expected
 }
 func loadProtectedSettings() (protectedSettings, error) {
+	return loadProtectedSettingsAt("/etc/asep/delivery-authority.json", "/opt/asep/delivery/bin/asep-orchestrator")
+}
+func loadProtectedSettingsAt(config, installed string) (protectedSettings, error) {
 	var settings protectedSettings
-	body, err := privateFile("/etc/asep/delivery-authority.json", 0, false, 8192)
+	body, err := privateFile(config, 0, false, 8192)
 	if err != nil {
 		return settings, errDeployment
 	}
@@ -112,7 +115,7 @@ func loadProtectedSettings() (protectedSettings, error) {
 		return settings, errDeployment
 	}
 	executable, err := os.Executable()
-	if err != nil || executable != "/opt/asep/delivery/bin/asep-orchestrator" {
+	if err != nil || executable != installed {
 		return settings, errDeployment
 	}
 	binary, err := privateFile(executable, 0, false, 67108864)
@@ -159,10 +162,25 @@ func databaseURL(path, role string, c protectedSettings) (string, error) {
 
 // RunProtected is an explicit opt-in command, never the existing synthetic server.
 // It cannot start from the agent checkout or default/missing configuration.
-func RunProtected(ctx context.Context) error {
+func RunProtected(ctx context.Context) error        { return runProtected(ctx, false, false) }
+func RunProtectedPricing(ctx context.Context) error { return runProtected(ctx, true, false) }
+func RunProtectedAsep48(ctx context.Context) error  { return runProtected(ctx, true, true) }
+func runProtected(ctx context.Context, pricing, asep48 bool) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	c, err := loadProtectedSettings()
+	var c protectedSettings
+	var err error
+	if asep48 {
+		c, err = loadProtectedSettingsAt("/etc/asep/mvp-asep48/listener.json", asep48Install)
+		if err == nil && (c.Bind != "127.0.0.1:9446" || c.ServiceUID != 990 || c.AgentUID != 994 ||
+			c.ControllerUID != 993 || c.ExecutorUID != 991 || c.OperatorUID != 992) {
+			return errDeployment
+		}
+	} else if pricing {
+		c, err = loadProtectedSettingsAt("/etc/asep/vn-t16-continuation/listener.json", "/opt/asep/vn-t16-continuation/asep-orchestrator")
+	} else {
+		c, err = loadProtectedSettings()
+	}
 	if err != nil {
 		return errDeployment
 	}
@@ -195,11 +213,15 @@ func RunProtected(ctx context.Context) error {
 	if err != nil {
 		return errDeployment
 	}
-	runtimeURL, err := databaseURL(c.RuntimeDSNFile, "asep_orch_runtime", c)
+	loader := databaseURL
+	if pricing {
+		loader = vnT16DatabaseURL
+	}
+	runtimeURL, err := loader(c.RuntimeDSNFile, "asep_orch_runtime", c)
 	if err != nil {
 		return errDeployment
 	}
-	issuerURL, err := databaseURL(c.IssuerDSNFile, "asep_orch_authority", c)
+	issuerURL, err := loader(c.IssuerDSNFile, "asep_orch_authority", c)
 	if err != nil {
 		return errDeployment
 	}

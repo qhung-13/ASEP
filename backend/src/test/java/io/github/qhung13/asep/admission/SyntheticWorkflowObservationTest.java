@@ -19,9 +19,18 @@ class SyntheticWorkflowObservationTest {
         var reader=new io.github.qhung13.asep.integration.internal.jira.FixtureJiraTicketReader(java.util.Map.of(selection,new io.github.qhung13.asep.integration.internal.jira.FixtureJiraTicketReader.Response(200,"application/json",json)));
         var admission=new SyntheticManualTicketAdmission(reader,actor::get,()->policy,new WorkflowPort(){public Outcome submit(Command c){throw new AssertionError();}public Outcome reconcile(Command c){throw new AssertionError();}});
         var prepared=admission.prepare(UUID.randomUUID().toString(),selection);String run=UUID.randomUUID().toString();var c=prepared.command();
-        var projection=new SyntheticWorkflowObservation(actor::get,()->policy,(id,subject)->{calls.incrementAndGet();return new View(new Workflow(id,subject,c.policyId(),1,c.sourceFingerprintSha256(),"COMPLETED_DRAFT_MR",7,4,0,3,384,120,0,List.of("synthetic:test:protected")),new Delivery("CONFIRMED","CONFIRMED","NO_PIPELINE","NOT_MERGED",true));});
-        var view=projection.read(prepared,run);assertEquals("NO_PIPELINE",view.delivery().ci());assertEquals("NOT_MERGED",view.delivery().humanMerge());assertTrue(view.delivery().synthetic());assertEquals(1,calls.get());
+        var observedCi = new AtomicReference<>("NO_PIPELINE");
+        var projection=new SyntheticWorkflowObservation(actor::get,()->policy,(id,subject)->{calls.incrementAndGet();return new View(new Workflow(id,subject,c.policyId(),1,c.sourceFingerprintSha256(),"COMPLETED_DRAFT_MR",7,4,0,3,384,120,0,List.of("synthetic:test:protected")),new Delivery("CONFIRMED","CONFIRMED",observedCi.get(),"NOT_MERGED",true));});
+        for (String ci : List.of("NO_PIPELINE", "PENDING", "FAILED")) {
+            observedCi.set(ci);
+            var view = projection.read(prepared, run);
+            assertEquals("CONFIRMED", view.delivery().draftMr());
+            assertEquals(ci, view.delivery().ci());
+            assertEquals("NOT_MERGED", view.delivery().humanMerge());
+            assertTrue(view.delivery().synthetic());
+        }
+        assertEquals(3,calls.get());
         for(var role:List.of(Role.VIEWER,Role.WORKER)){actor.set(new Actor("synthetic-owner",role));assertThrows(Denied.class,()->projection.read(prepared,run));}
-        actor.set(new Actor("synthetic-different-owner",Role.OWNER));assertThrows(Denied.class,()->projection.read(prepared,run));assertEquals(1,calls.get());
+        actor.set(new Actor("synthetic-different-owner",Role.OWNER));assertThrows(Denied.class,()->projection.read(prepared,run));assertEquals(3,calls.get());
     }
 }

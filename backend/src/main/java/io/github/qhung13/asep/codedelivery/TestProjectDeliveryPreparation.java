@@ -101,6 +101,8 @@ public final class TestProjectDeliveryPreparation {
         }
     }
     static Draft render(TestProjectDeliveryRequest request) {
+        if(PricingDeliveryProfile.selected(request)) return new Draft("Draft: ASEP VN-T16 pricing "+request.operationId(),
+                "VN-T16 isolated pricing candidate: `"+request.candidateCommitSha()+"`\nManifest: `"+request.manifestSha256()+"`\nOperation: `"+request.operationId()+"`\nIntent: `"+request.bodyHash()+"`\nHuman review and merge required.\nCI status is recorded separately.");
         return new Draft("Draft: ASEP VN-T14 test " + request.operationId(),
                     "VN-T14 isolated test candidate: `" + request.candidateCommitSha() + "`\n"
                     + "Manifest: `" + request.manifestSha256() + "`\nOperation: `" + request.operationId() + "`\n"
@@ -111,6 +113,10 @@ public final class TestProjectDeliveryPreparation {
                 && expires.isAfter(issued) && Duration.between(issued, now).compareTo(profile.maximumReceiptAge()) <= 0;
     }
     void inspectObjects(TestProjectDeliveryRequest r) {
+        if(PricingDeliveryProfile.selected(r)) {
+            PricingDeliveryProfile.require(profile);
+            PricingDeliveryProfile.inspect(r,artifacts);return;
+        }
         CommitObject candidate = commit(object(ObjectType.COMMIT, r.candidateCommitSha(), 8192));
         CommitObject base = commit(object(ObjectType.COMMIT, r.baseSha(), 8192));
         if (!candidate.tree.equals(r.candidateTreeSha()) || !candidate.parents.equals(List.of(r.baseSha()))

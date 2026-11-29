@@ -1,0 +1,23 @@
+[Unit]
+Description=ASEP VN-T16 local Go admission request
+
+[Service]
+Type=exec
+User=asep-orchestrator
+Group=asep-orchestrator
+ExecStart=/opt/asep/vn-t16-live/asep-orchestrator serve-vn-t16-intake
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+RuntimeMaxSec=10s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=

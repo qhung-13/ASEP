@@ -52,23 +52,65 @@ public final class DeliveryRuntimeCommand {
             execute(args[0],UUID.fromString(args[1]));
         }catch(Exception denied){System.err.println("Protected delivery unavailable or denied; retain durable facts and use read-only reconciliation after uncertainty.");System.exit(1);}
     }
-    private static void execute(String mode,UUID operation)throws Exception{
-        var c=ProtectedDeliveryRuntime.authenticate("delivery-executor");boolean mutation=mode.equals("once");
+    private static void execute(String mode,UUID operation)throws Exception{execute(mode,operation,false);}
+    static void execute(String mode,UUID operation,boolean pricing)throws Exception{
+        var c=pricing?ProtectedDeliveryRuntime.authenticatePricing("delivery-executor"):ProtectedDeliveryRuntime.authenticate("delivery-executor");boolean mutation=mode.equals("once");
         if(mutation&&!c.liveWritesEnabled())throw ProtectedDeliveryRuntime.denied(); // Before all secret/network access.
         var store=new ControllerEvidenceStore(c.evidenceRoot(),c.controllerUid(),operation);var request=store.request();
+        run(c,mutation,pricing,store,request,c.enrollmentRoot(),
+            pricing&&mutation?PricingContinuationCommand.controls(request):GitLabDeliveryAdapter.SendControls.NONE,null);
+    }
+    static void executeSuccessor(TestProjectDeliveryRequest original,PricingDeliverySuccessor successor,
+            ControllerEvidenceStore store,Path enrollment,PricingDeliveryControls controls)throws Exception{
+        var c=ProtectedDeliveryRuntime.authenticatePricing("delivery-executor");
+        if(!c.liveWritesEnabled())throw ProtectedDeliveryRuntime.denied();
+        run(c,true,true,store,original,enrollment,controls,successor);
+    }
+    static void executeAsep48(String mode,ControllerEvidenceStore store,java.time.Instant cutoff)throws Exception{
+        executeAsep48(mode,store,cutoff,URI.create("https://gitlab.com"),()->Asep48DeliveryCommand.controls(store));
+    }
+    static void executeAsep48(String mode,ControllerEvidenceStore store,java.time.Instant cutoff,URI origin,
+            java.util.function.Supplier<GitLabDeliveryAdapter.SendControls> controls)throws Exception{
+        var c=ProtectedDeliveryRuntime.authenticateAsep48();
+        boolean mutation=mode.equals("once");
+        if ((!mutation&&!mode.equals("reconcile")) || mutation!=c.liveWritesEnabled()
+                || mutation&&!cutoff.isAfter(Clock.systemUTC().instant())) throw ProtectedDeliveryRuntime.denied();
+        if (mutation) Asep48DeliveryCommand.reserveOnce(store.request());
+        run(c,mutation,true,store,store.request(),c.enrollmentRoot(),
+                mutation?controls.get():GitLabDeliveryAdapter.SendControls.NONE,null,origin);
+    }
+    private static void run(ProtectedDeliveryRuntime.Settings c,boolean mutation,boolean pricing,
+            ControllerEvidenceStore store,TestProjectDeliveryRequest original,Path enrollment,
+            GitLabDeliveryAdapter.SendControls controls,PricingDeliverySuccessor successor)throws Exception{
+        run(c,mutation,pricing,store,original,enrollment,controls,successor,URI.create("https://gitlab.com"));
+    }
+    static void run(ProtectedDeliveryRuntime.Settings c,boolean mutation,boolean pricing,
+            ControllerEvidenceStore store,TestProjectDeliveryRequest original,Path enrollment,
+            GitLabDeliveryAdapter.SendControls controls,PricingDeliverySuccessor successor,URI origin)throws Exception{
+        UUID operation=original.operationId();
         var identity=ProtectedDeliveryRuntime.identity(c);var database=ProtectedDeliveryRuntime.database(c);
-        try(var authority=new GoDeliveryAuthoritySource(URI.create(c.goOrigin()),operation,identity,c.goServerCertificateSha256(),Duration.ofSeconds(5));
+        Clock clock=Clock.systemUTC();
+        String successorHash=successor==null?null:successor.bodyHash();
+        try(var authority=new GoDeliveryAuthoritySource(URI.create(c.goOrigin()),operation,identity,c.goServerCertificateSha256(),Duration.ofSeconds(5),successorHash);
             var go=new GoDeliveryMessages(URI.create(c.goOrigin()),identity,c.goServerCertificateSha256(),Duration.ofSeconds(5))){
-            var owner=new TestProjectOwnerGrantVerifier(new JdbcOwnerGrantSource(database),Clock.systemUTC());
-            var policy=new TestProjectCurrentPolicyVerifier(authority,Clock.systemUTC(),Duration.ofSeconds(10));
+            var owner=new TestProjectOwnerGrantVerifier(new JdbcOwnerGrantSource(database),clock);
+            var policy=new TestProjectCurrentPolicyVerifier(authority,clock,Duration.ofSeconds(10));
+            var history=pricing?new JdbcPricingSuccessor(database,"asep_owner_fixture",clock):null;
             var credentials=new ProtectedDeliveryExecutor.Credentials(){
                 public String read(String digest){return ProtectedDeliveryRuntime.credential(c.readCredential(),c.serviceUid(),digest);}
                 public String write(String digest){return ProtectedDeliveryRuntime.credential(c.writeCredential(),c.serviceUid(),digest);}
             };
-            var channel=new DeliveryMessagePump.Channel(){public DeliveryIntentInbox.Envelope claim(){return go.claim(operation);}public void acknowledge(UUID id,String hash,UUID token){go.acknowledge(id,hash,token);}public void outcome(TestProjectDeliveryRecord.Callback callback){go.outcome(callback);}};
-            var context=new ProtectedDeliveryExecutor.Context(store,c.profile(),new ProtectedDeliveryEnrollment(c.enrollmentRoot(),Clock.systemUTC()),
-                    credentials,database,new TestProjectTrustedEvidenceComposite(owner,policy),channel,URI.create("https://gitlab.com"),Clock.systemUTC());
-            try(var executor=ProtectedDeliveryExecutor.open(context,mutation,c.liveWritesEnabled())){
+            var channel=new DeliveryMessagePump.Channel(){
+                public DeliveryIntentInbox.Envelope claim(){return go.claim(operation);}
+                public void acknowledge(UUID id,String hash,UUID token){go.acknowledge(id,hash,token);}
+                public void outcome(TestProjectDeliveryRecord.Callback callback){
+                    go.outcome(callback,history==null?null:history.callbackSuccessor(callback));
+                }
+            };
+            var context=new ProtectedDeliveryExecutor.Context(store,c.profile(),new ProtectedDeliveryEnrollment(enrollment,clock),
+                    credentials,database,successor==null?new TestProjectTrustedEvidenceComposite(owner,policy):policy,channel,origin,clock,controls);
+            try(var executor=successor==null?ProtectedDeliveryExecutor.open(context,mutation,c.liveWritesEnabled())
+                    :ProtectedDeliveryExecutor.openSuccessor(context,c.liveWritesEnabled(),original,successor,"asep_owner_fixture")){
                 var result=executor.run();executor.publishOutcomes();
                 System.out.println(JdbcDeliveryLedger.JSON.writeValueAsString(Map.of("operationId",operation,"revision",result.revision(),"push",result.push(),"mergeRequest",result.mergeRequest(),"knownMrIids",result.knownMrIids(),"residualRace",result.residualRace(),"exactRemoteCandidateObserved",result.exactRemoteCandidateObserved(),"workflowAcceptance","inspect authenticated Go outcome")));
             }

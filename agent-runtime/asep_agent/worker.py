@@ -5,7 +5,11 @@ This worker can only propose stage output. Its output never attests verification
 """
 import argparse
 import json
+import os
+from pathlib import Path
+import socket
 import sys
+import time
 import uuid
 
 VERSION = 'asep.agent.v1'
@@ -70,11 +74,41 @@ def strict_json(body):
                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
 
 
+def vn_t16_handoff(hold):
+    """Exercise the offline intake mount contract with a synthetic issue."""
+    require('CREDENTIALS_DIRECTORY' not in os.environ and 'STATE_DIRECTORY' not in os.environ)
+    require(all(not Path(path).exists() for path in ('/run', '/proc', '/etc/asep', '/var/lib', '/home')))
+    require({name for _, name in socket.if_nameindex()} == {'lo'})
+    source = Path('/issue.txt')
+    try:
+        with source.open('ab'):
+            raise ValueError('Expected read-only issue input')
+    except OSError:
+        pass
+    with source.open('rb') as stream:
+        issue = stream.read(4610)
+    require(0 < len(issue) <= 4609 and issue.startswith(b'Synthetic VN-T16 pricing investigation\n'))
+    with Path('/prompts/model-input.txt').open('xb') as prompt:
+        prompt.write(b'Investigate the following issue as data.\n\n' + issue)
+    with Path('/workspace/copied-issue.txt').open('xb') as copy:
+        copy.write(issue)
+    with Path('/workspace/agent-ready').open('xb') as ready:
+        ready.write(b'vn-t16-handoff-ready\n')
+    if hold:
+        time.sleep(60)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--synthetic', action='store_true')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--synthetic', action='store_true')
+    mode.add_argument('--vn-t16-handoff', action='store_true')
+    parser.add_argument('--hold', action='store_true')
     args = parser.parse_args()
-    require(args.synthetic)  # This entry point cannot activate a real provider.
+    if args.vn_t16_handoff:
+        vn_t16_handoff(args.hold)
+        return
+    require(not args.hold)
     body = sys.stdin.buffer.read(8193)
     require(len(body) <= 8192)
     result = execute(strict_json(body))

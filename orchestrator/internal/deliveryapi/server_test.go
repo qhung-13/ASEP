@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/qhung-13/ASEP/orchestrator/internal/workflow"
@@ -14,6 +15,44 @@ import (
 type sourceStub struct {
 	calls int
 	err   error
+}
+
+type successorSourceStub struct {
+	sourceStub
+	hash string
+}
+
+func (s *successorSourceStub) CurrentPricingSuccessorAuthority(_ context.Context, op, run, attempt, hash string) (workflow.DeliveryAuthority, error) {
+	s.hash = hash
+	return workflow.DeliveryAuthority{OperationID: op, RunID: run, AttemptID: attempt, DeliveryPolicyApproved: true}, nil
+}
+
+func TestAuthorityReaderSuccessorUsesOnlyExactAuthenticatedRoute(t *testing.T) {
+	uri, _ := url.Parse(ReaderIdentity)
+	leaf := &x509.Certificate{URIs: []*url.URL{uri}}
+	state := &tls.ConnectionState{Version: tls.VersionTLS13, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	id := "00000000-0000-4000-8000-000000000001"
+	path := "https://internal/internal/v1/delivery-authority/" + id + "/" + id + "/" + id + "/"
+	hash := strings.Repeat("a", 64)
+	for _, scenario := range []struct {
+		suffix   string
+		tlsState *tls.ConnectionState
+		status   int
+	}{
+		{hash, state, 200}, {hash, nil, 403}, {hash + "?approved=true", state, 404},
+		{strings.Repeat("A", 64), state, 404}, {hash + "/extra", state, 404},
+	} {
+		source := &successorSourceStub{}
+		h, _ := New(source)
+		r := httptest.NewRequest("GET", path+scenario.suffix, nil)
+		r.TLS = scenario.tlsState
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != scenario.status || source.calls != 0 ||
+			(scenario.status == 200 && source.hash != hash) || (scenario.status != 200 && source.hash != "") {
+			t.Fatalf("unexpected response or source invocation for status %d", scenario.status)
+		}
+	}
 }
 
 func (s *sourceStub) CurrentDeliveryAuthority(_ context.Context, op, run, attempt string) (workflow.DeliveryAuthority, error) {

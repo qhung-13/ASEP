@@ -24,6 +24,8 @@ final class NativeGitLabFixture implements AutoCloseable {
     final AtomicReference<Throwable> errors=new AtomicReference<>();final AtomicInteger pushes=new AtomicInteger(),creates=new AtomicInteger(),forbidden=new AtomicInteger();
     final List<Map<String,Object>> mrs=new CopyOnWriteArrayList<>();
     volatile Runnable beforePush=()->{},beforeMr=()->{};volatile boolean losePush,loseMr,incompleteMrs,wrongProject,unreadable;volatile int mrStatus=201;
+    volatile boolean pageOneLinks, hideMrs;
+    volatile boolean advertiseShallowBaselineAsComplete;
     final byte[] base;final String baseSha,baseTree;
     NativeGitLabFixture(Path directory)throws Exception{
         Files.createDirectories(directory);bare=directory.resolve("repo.git");
@@ -39,6 +41,16 @@ final class NativeGitLabFixture implements AutoCloseable {
                 if(method.equals("GET")&&path.endsWith("/info/refs")){
                     byte[] advertisement=git(null,"--git-dir="+bare,"receive-pack","--stateless-rpc","--advertise-refs",bare.toString());
                     var out=new ByteArrayOutputStream();out.writeBytes(GitReceivePack.packet("# service=git-receive-pack\n"));out.writeBytes("0000".getBytes(StandardCharsets.US_ASCII));out.writeBytes(advertisement);
+                    if(advertiseShallowBaselineAsComplete){
+                        // This owned repository retains only the exact pinned baseline.
+                        // GitLab's complete repository does not advertise that shallow boundary.
+                        out.reset();out.writeBytes(GitReceivePack.packet("# service=git-receive-pack\n"));
+                        out.writeBytes("0000".getBytes(StandardCharsets.US_ASCII));
+                        for(String packet:GitReceivePack.packets(advertisement)){
+                            if(packet.startsWith("shallow "))continue;
+                            out.writeBytes(packet.isEmpty()?"0000".getBytes(StandardCharsets.US_ASCII):GitReceivePack.packet(packet));
+                        }
+                    }
                     exchange.getResponseHeaders().set("Content-Type","application/x-git-receive-pack-advertisement");send(exchange,200,out.toByteArray());return;
                 }
                 if(method.equals("POST")&&path.endsWith("/git-receive-pack")){
@@ -58,8 +70,15 @@ final class NativeGitLabFixture implements AutoCloseable {
                 }
                 if(path.equals("/api/v4/projects/87786140/merge_requests")){
                     if(method.equals("GET")){
-                        var headers=exchange.getResponseHeaders();headers.set("X-Page","1");headers.set("X-Per-Page","100");headers.set("X-Total",Integer.toString(mrs.size()));headers.set("X-Total-Pages","1");headers.set("X-Next-Page","");
-                        if(incompleteMrs)headers.set("Link","<https://not-followed.invalid/>; rel=\"next\"");send(exchange,200,json(mrs));return;
+                        var visible = hideMrs ? List.of() : mrs;
+                        var headers=exchange.getResponseHeaders();headers.set("X-Page","1");headers.set("X-Per-Page","100");headers.set("X-Total",Integer.toString(visible.size()));headers.set("X-Total-Pages","1");headers.set("X-Next-Page","");
+                        if(incompleteMrs)headers.set("Link","<https://not-followed.invalid/>; rel=\"next\"");
+                        if(pageOneLinks){
+                            String link=origin()+path+"?"+exchange.getRequestURI().getRawQuery()
+                                    +"&id=87786140&order_by=created_at&sort=desc&with_labels_details=false&with_merge_status_recheck=false";
+                            headers.add("Link","<"+link+">; rel=\"first\", <"+link+">; rel=\"last\"");
+                        }
+                        send(exchange,200,json(visible));return;
                     }
                     if(method.equals("POST")){
                         creates.incrementAndGet();if(mrStatus!=201){exchange.sendResponseHeaders(mrStatus,-1);return;}

@@ -1,0 +1,7 @@
+[Service]
+EnvironmentFile=/etc/asep/vn-t16/investigation.env
+RuntimeMaxSec=90s
+RestrictAddressFamilies=AF_NETLINK
+ExecStart=
+ExecStart=/usr/lib/jvm/java-21-openjdk-amd64/bin/java -XX:-HeapDumpOnOutOfMemoryError -XX:-UsePerfData -XX:+DisableAttachMechanism -Djava.io.tmpdir=%t/asep-vn-t16-live-intake -Dloader.main=io.github.qhung13.asep.integration.internal.jira.VnT16IntakeCredentialCheck -cp /opt/asep/vn-t16-live/asep-backend.jar org.springframework.boot.loader.launch.PropertiesLauncher live-investigation
+ExecStopPost=

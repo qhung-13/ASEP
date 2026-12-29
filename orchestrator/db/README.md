@@ -158,3 +158,9 @@ The tagged integration test `TestRuntimeCannotRewriteTransitionAudit` verifies
 actual SQLSTATE `42501` for an attempted audit UPDATE. Disposable CI creates a
 fresh PostgreSQL database, applies Flyway V1-V4 and executes the full tagged
 race suite. Existing migrations V1-V3 are unchanged.
+
+## V21: Owner run closeout
+
+V21 adds the typed `OWNER_CLOSEOUT` audit entry and its allowed state edges to
+`workflow_transitions`. It adds no table, role privilege or data change. See
+[Owner run closeout](../../docs/verification/vnext/RUN_CLOSEOUT.md).

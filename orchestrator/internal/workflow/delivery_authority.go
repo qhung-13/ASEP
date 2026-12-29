@@ -165,6 +165,19 @@ func lockDeliveryPolicy(ctx context.Context, tx *sql.Tx, policy string, epoch in
 	return expires, nil
 }
 
+// lockUnexpiredDeliveryPolicy also compares the locked expiry with the database clock.
+func lockUnexpiredDeliveryPolicy(ctx context.Context, tx *sql.Tx, policy string, epoch int64) error {
+	expires, err := lockDeliveryPolicy(ctx, tx, policy, epoch)
+	if err != nil {
+		return err
+	}
+	var current bool
+	if tx.QueryRowContext(ctx, `SELECT $1::timestamptz>clock_timestamp()`, expires).Scan(&current) != nil || !current {
+		return ErrDeliveryDenied
+	}
+	return nil
+}
+
 // AuthorizeDelivery accepts only an independently issued review ID. No caller boolean,
 // synthetic prefix or request payload can manufacture the protected review/policy rows.
 // Upstream real REVIEWING entry and protected evidence issuance must exist before use.

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 INSTALL = Path("/opt/asep/vn-t16-live")
 MODEL = "asep-qwen35-9b-8k:latest"
@@ -80,6 +81,20 @@ def precheck(source, query):
         raise ValueError
 
 
+def await_model_unloaded(query, seconds=5):
+    """Let the previous stage's keep_alive=0 unload finish; precheck stays authoritative."""
+    deadline = time.monotonic() + seconds
+    while query("GET", "/api/ps")["models"] and time.monotonic() < deadline:
+        time.sleep(0.25)
+
+
+def encode_stage(proposal, tokens):
+    # Java bounds stage output at 8192 bytes, so do not inflate non-ASCII text to \u escapes.
+    return json.dumps({"proposal": proposal, "outputTokens": tokens, "modelDigest": DIGEST,
+                       "model": MODEL, "runtimeVersion": "0.40.8"},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
 def isolated_prompt(issue, source, stage="investigation", prior=None):
     command = [
         "/usr/bin/bwrap", "--unshare-user", "--unshare-all", "--disable-userns", "--die-with-parent",
@@ -132,12 +147,12 @@ def execution_stage(stage, runtime=Path("/run/asep-vn-t16-execution")):
     source = root / "base/pricing.js"
     fields = {"investigation": ("finding", "test_case"), "planning": ("path", "change", "test"),
               "implementation": ("expression",)}[stage]
+    await_model_unloaded(request)
     precheck(source, request)
     prior = None if stage == "investigation" else payload / "workspace/prior.json"
     proposal, tokens = generate_proposal(isolated_prompt(payload / "issue.txt", source, stage, prior), fields, request,
                                          "src/pricing.js" if stage == "planning" else None)
-    print(json.dumps({"proposal": proposal, "outputTokens": tokens, "modelDigest": DIGEST,
-                      "model": MODEL, "runtimeVersion": "0.40.8"}, separators=(",", ":")))
+    sys.stdout.buffer.write(encode_stage(proposal, tokens))
 
 
 def execution_check(runtime=Path("/run/asep-vn-t16-execution")):

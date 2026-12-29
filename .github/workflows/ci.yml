@@ -129,3 +129,15 @@ jobs:
         env:
           ASEP_VN_T10_DISPOSABLE_DB: "true"
         run: bash scripts/ci_verify.sh
+
+      - name: Verify VN-T16 expired-run closeout in its own database
+        env:
+          ASEP_VN_T10_DISPOSABLE_DB: "true"
+          ASEP_VN_T11_HARNESS_MODE: vn-t16-closeout
+        run: bash scripts/ci_verify.sh
+
+      - name: Verify Owner run closeout on the complete V1-V21 schema
+        env:
+          ASEP_VN_T10_DISPOSABLE_DB: "true"
+          ASEP_VN_T11_HARNESS_MODE: run-closeout
+        run: bash scripts/ci_verify.sh

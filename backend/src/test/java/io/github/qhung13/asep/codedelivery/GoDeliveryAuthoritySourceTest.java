@@ -64,10 +64,11 @@ class GoDeliveryAuthoritySourceTest {
         server.setHttpsConfigurator(new HttpsConfigurator(serverContext){@Override public void configure(com.sun.net.httpserver.HttpsParameters p){var settings=serverContext.getDefaultSSLParameters();settings.setProtocols(new String[]{"TLSv1.3"});settings.setNeedClientAuth(true);p.setSSLParameters(settings);}});
         server.setExecutor(executor);
         String path="/internal/v1/delivery-authority/"+operation+"/"+run+"/"+attempt;
+        var expected=new AtomicReference<>(path);
         server.createContext("/",exchange->{
             requests.incrementAndGet();
             try {
-                assertEquals(path,exchange.getRequestURI().toString());assertEquals("GET",exchange.getRequestMethod());
+                assertEquals(expected.get(),exchange.getRequestURI().toString());assertEquals("GET",exchange.getRequestMethod());
                 assertEquals("CN=fixture-client",((com.sun.net.httpserver.HttpsExchange)exchange).getSSLSession().getPeerPrincipal().getName());
                 exchange.getResponseHeaders().set("Content-Type","application/json");
                 if(mode.get().equals("redirect")){exchange.getResponseHeaders().set("Location","https://example.invalid/");exchange.sendResponseHeaders(302,-1);return;}
@@ -83,6 +84,12 @@ class GoDeliveryAuthoritySourceTest {
         server.start();var origin=URI.create("https://127.0.0.1:"+server.getAddress().getPort());
         try(var source=new GoDeliveryAuthoritySource(origin,operation,clientContext,pin,Duration.ofSeconds(2))){
             assertEquals(snapshot,source.read(run,attempt));
+            // The successor route is the same authority plus its bound proof hash.
+            String successorHash="e".repeat(64);expected.set(path+"/"+successorHash);
+            try(var successor=new GoDeliveryAuthoritySource(origin,operation,clientContext,pin,Duration.ofSeconds(2),successorHash)){
+                assertEquals(snapshot,successor.read(run,attempt));
+            }
+            expected.set(path);
             body.set("[]".getBytes(StandardCharsets.US_ASCII));assertThrows(IllegalStateException.class,()->source.read(run,attempt));
             body.set((JdbcDeliveryLedger.JSON.writeValueAsString(snapshot).replace("\"runId\":","\"unknown\":")).getBytes(StandardCharsets.UTF_8));
             assertThrows(IllegalStateException.class,()->source.read(run,attempt));
@@ -98,7 +105,7 @@ class GoDeliveryAuthoritySourceTest {
             try { if(stalled.get()) assertTrue(completed.await(5,TimeUnit.SECONDS)); }
             finally { server.stop(0);executor.shutdown();assertTrue(executor.awaitTermination(5,TimeUnit.SECONDS)); }
         }
-        assertEquals(7,requests.get());assertNull(errors.get());
+        assertEquals(8,requests.get());assertNull(errors.get());
     }
     @Test void messageAckMustBeExplicitAndNoMessageIsOnlyValidForClaim()throws Exception{
         var serverIdentity=identity("ack-server","ip:127.0.0.1");var clientIdentity=identity("ack-client","uri:spiffe://asep.local/code-delivery");

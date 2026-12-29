@@ -156,6 +156,7 @@ class TestProjectDeliveryCoordinatorPostgresTest {
             final List<MergeRequest> mrs = new ArrayList<>();
             boolean readable = true;
             boolean failInspect;
+            int failNextInspects;
             boolean branchComplete = true;
             boolean mrListComplete = true;
             boolean losePushReply;
@@ -188,6 +189,7 @@ class TestProjectDeliveryCoordinatorPostgresTest {
             }
             Inspection inspect(TestProjectDeliveryRequest request) {
                 if (failInspect) throw new IllegalStateException("SECRET_INSPECTION");
+                if (failNextInspects > 0) { failNextInspects--; throw new IllegalStateException("SECRET_INSPECTION"); }
                 inspectCount++;
                 if (inspectCount == 3) onThirdInspect.run();
                 var empty = new CollectionObservation(0, true);
@@ -248,6 +250,24 @@ class TestProjectDeliveryCoordinatorPostgresTest {
         assertTrue(recovered.exactRemoteCandidateObserved());
         assertEquals(1, fixture.remote.pushWrites);
         assertEquals(1, fixture.remote.mrWrites);
+    }
+
+    @Test void transientInspectionFailureAfterEachSendStillCompletesOnce() {
+        fixture.remote.afterPush = () -> fixture.remote.failNextInspects = 1;
+        fixture.remote.afterMr = () -> fixture.remote.failNextInspects = 2;
+        var completed = fixture.coordinator().runOnce(fixture.request);
+        assertFalse(completed.residualRace());
+        assertTrue(completed.exactRemoteCandidateObserved());
+        assertEquals(1, fixture.remote.pushWrites);
+        assertEquals(1, fixture.remote.mrWrites);
+    }
+
+    @Test void persistentInspectionFailureAfterPushStillRecordsRaceAndStops() {
+        fixture.remote.afterPush = () -> fixture.remote.failInspect = true;
+        var raced = fixture.coordinator().runOnce(fixture.request);
+        assertTrue(raced.residualRace());
+        assertEquals(1, fixture.remote.pushWrites);
+        assertEquals(0, fixture.remote.mrWrites);
     }
 
     @Test void revokedGrantAfterCommittedClaimNeverReissuesPush() {

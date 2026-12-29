@@ -99,7 +99,7 @@ class FixtureJiraTicketReaderTest {
         rejected(() -> reader(200, "application/json", body).read(SELECTED, LIMITS), JiraReadException.Reason.INVALID_RESPONSE);
     }
 
-    @ParameterizedTest @ValueSource(strings = {"version", "content", "media", "nested-doc", "missing-text", "text-type", "text-children", "hard-break-children", "scalar"})
+    @ParameterizedTest @ValueSource(strings = {"version", "content", "media", "nested-doc", "missing-text", "text-type", "text-children", "hard-break-children", "scalar", "empty-list", "empty-text-block"})
     void rejectsMalformedOrUnsupportedAdf(String mode) throws Exception {
         var payload = payload();
         var fields = (ObjectNode) payload.get("fields");
@@ -116,8 +116,19 @@ class FixtureJiraTicketReaderTest {
             case "text-children" -> leaf.putArray("content");
             case "hard-break-children" -> leaf.put("type", "hardBreak").putArray("content");
             case "scalar" -> fields.put("description", PRIVATE);
+            case "empty-list" -> doc.withArray("content").addObject().put("type", "bulletList");
+            case "empty-text-block" -> doc.withArray("content").addObject().put("type", "paragraph").put("text", PRIVATE);
         }
         rejected(() -> read(payload), JiraReadException.Reason.INVALID_RESPONSE);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"paragraph", "heading", "codeBlock"})
+    void acceptsBlankBlocksWithoutContent(String type) throws Exception {
+        var payload = payload();
+        var doc = (ObjectNode) payload.get("fields").get("description");
+        String before = read(payload).description();
+        doc.withArray("content").addObject().put("type", type);
+        assertEquals(before + "\n", read(payload).description());
     }
 
     @Test void enforcesIndependentByteDepthAndNodeLimits() throws Exception {

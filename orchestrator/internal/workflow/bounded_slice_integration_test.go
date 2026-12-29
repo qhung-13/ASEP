@@ -474,6 +474,34 @@ func (f *boundedFixture) confirmedDelivery(t *testing.T, run string, lost bool) 
 		t.Fatal("Go outcome not confirmed", err)
 	}
 }
+func TestBoundedSlicePolicyExpiryStopsReservationAndAdvance(t *testing.T) {
+	f := newBoundedFixture(t)
+	f.policy = "synthetic-slice-" + f.id(t)
+	var expires time.Time
+	if err := f.policyDB.QueryRowContext(f.ctx, `INSERT INTO orchestration.delivery_policies(policy_id,policy_epoch,project_id,repository_path,target_branch,enabled,expires_at) VALUES($1,1,87786140,'qhung-13/asep-m01-sandbox','main',true,clock_timestamp()+interval '8 seconds') RETURNING expires_at`, f.policy).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	command, run, app := f.admit(t, "16401", sliceLimits())
+	lease, input, finding := f.stage(t, command, run.RunID, "INVESTIGATING", "success")
+	if _, err := f.db.ExecContext(f.ctx, `SELECT pg_sleep(GREATEST(0,extract(epoch FROM $1::timestamptz-clock_timestamp())))`, expires); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.ReserveSliceAgentTask(f.ctx, lease, f.operation, "success"); !errors.Is(err, workflow.ErrDeliveryDenied) {
+		t.Fatalf("expired policy dispatched a model call: %v", err)
+	}
+	raw, err := json.Marshal(finding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.AcceptSliceAgentResult(f.ctx, lease, input, f.id(t), raw); !errors.Is(err, workflow.ErrDeliveryDenied) {
+		t.Fatalf("expired policy advanced a stage: %v", err)
+	}
+	f.stop(t, command, lease, "BLOCKED", "expired-policy")
+	f.noDelivery(t, run.RunID, "BLOCKED")
+	app.finish(t)
+	f.peer.finish(t)
+}
+
 func TestBoundedSliceRevocationBeforeAcceptingValidPlan(t *testing.T) {
 	f := newBoundedFixture(t)
 	command, run, app := f.admit(t, "16301", sliceLimits())

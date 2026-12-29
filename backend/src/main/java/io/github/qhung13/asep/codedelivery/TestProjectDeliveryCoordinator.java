@@ -38,6 +38,10 @@ public final class TestProjectDeliveryCoordinator {
     private final ReadPort reader;
     private final WritePort writer;
 
+    private static final int REVALIDATION_ATTEMPTS = 3;
+    private static final java.time.Duration REVALIDATION_PAUSE = java.time.Duration.ofMillis(500);
+    private static final java.time.Duration REVALIDATION_WINDOW = java.time.Duration.ofSeconds(10);
+
     public TestProjectDeliveryCoordinator(JdbcTestProjectDeliveryLedger ledger, TestProjectDeliveryGate gate,
             TestProjectDeliveryPreparation preparation, ReadPort reader, WritePort writer) {
         this(ledger, gate::requireBeforeMutation, preparation::prepare, reader, writer);
@@ -123,13 +127,21 @@ public final class TestProjectDeliveryCoordinator {
     }
 
     private TestProjectDeliveryRecord revalidateAfterSend(TestProjectDeliveryRequest request,TestProjectDeliveryRecord state) {
-        try { gate.accept(request,inspectOrUnavailable(request));preparation.apply(request);return state; }
-        catch(RuntimeException noLongerAuthorized) {
-            // Preserve actual remote facts. A revocation/expiry/cancellation race
-            // cannot be reported as clean completion, even when the POST succeeded.
-            for(int n=0;n<3;n++){var update=ledger.recordResidualRace(state);state=update.record();if(update.applied()||state.residualRace())return state;}
-            throw new DeliveryException(DeliveryException.Kind.UNAVAILABLE);
+        // The race marker is irreversible, so one failed read must not set it. A real
+        // revocation, expiry or cancellation persists and is still recorded below.
+        long started=System.nanoTime();
+        for(int attempt=1;;attempt++) {
+            try { gate.accept(request,inspectOrUnavailable(request));preparation.apply(request);return state; }
+            catch(RuntimeException unconfirmed) {
+                if(attempt==REVALIDATION_ATTEMPTS||System.nanoTime()-started>=REVALIDATION_WINDOW.toNanos())break;
+                try { Thread.sleep(REVALIDATION_PAUSE); }
+                catch(InterruptedException interrupted) { Thread.currentThread().interrupt();break; }
+            }
         }
+        // Preserve actual remote facts. A revocation/expiry/cancellation race
+        // cannot be reported as clean completion, even when the POST succeeded.
+        for(int n=0;n<3;n++){var update=ledger.recordResidualRace(state);state=update.record();if(update.applied()||state.residualRace())return state;}
+        throw new DeliveryException(DeliveryException.Kind.UNAVAILABLE);
     }
 
     /** Read-only recovery is permitted without any live grant or writer capability. */

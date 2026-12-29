@@ -146,7 +146,11 @@ func serve() error {
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
 	signals, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	// Serve returns as soon as Shutdown starts; wait for in-flight requests to drain
+	// before the deferred database closes run.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-signals.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -155,6 +159,7 @@ func serve() error {
 	logger.Info("service_ready", "bind", "loopback", "api_mode", "synthetic_only")
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
+		<-drained
 		return nil
 	}
 	return err

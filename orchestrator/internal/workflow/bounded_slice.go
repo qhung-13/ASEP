@@ -90,7 +90,7 @@ func (s *Store) ReserveSliceAgentTask(ctx context.Context, l TaskLease, operatio
 	if err = checkBoundedPolicy(ctx, tx, l.RunID, task.PolicyEpoch); err != nil {
 		return AgentTaskV1{}, err
 	}
-	if _, err = lockDeliveryPolicy(ctx, tx, task.PolicyID, task.PolicyEpoch); err != nil {
+	if err = lockUnexpiredDeliveryPolicy(ctx, tx, task.PolicyID, task.PolicyEpoch); err != nil {
 		return AgentTaskV1{}, err
 	}
 	var eligible bool
@@ -178,7 +178,7 @@ func (s *Store) advanceBoundedSlice(ctx context.Context, c SliceAdvance, local b
 	if err = checkBoundedPolicy(ctx, tx, c.Lease.RunID, epoch); err != nil {
 		return advanceReceipt{}, err
 	}
-	if _, err = lockDeliveryPolicy(ctx, tx, policy, epoch); err != nil {
+	if err = lockUnexpiredDeliveryPolicy(ctx, tx, policy, epoch); err != nil {
 		return advanceReceipt{}, err
 	}
 	var fresh bool

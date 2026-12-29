@@ -46,6 +46,12 @@ final class JiraIssueJson {
             }
             case "doc", "paragraph", "heading", "blockquote", "bulletList", "orderedList", "listItem", "codeBlock" -> {
                 JsonNode content = node.get("content");
+                // Jira omits content on blank paragraphs, headings and code blocks.
+                if (content == null && java.util.Set.of("paragraph", "heading", "codeBlock").contains(type)) {
+                    if (node.has("text")) throw invalid();
+                    text.append('\n');
+                    break;
+                }
                 if (content == null || !content.isArray()) throw invalid();
                 for (JsonNode child : content) {
                     String childType = text(child.get("type"));

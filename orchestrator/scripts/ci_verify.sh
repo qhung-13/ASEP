@@ -17,11 +17,15 @@ done
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # proof-only and cleanup-failure exercise this harness, never production behavior.
 mode="${ASEP_VN_T11_HARNESS_MODE:-all}"
-case "$mode" in all|proof-only|cleanup-failure|heartbeat|b2|rf06-process|rf07a|rf07b|rf08|rf09|rf10|manual-admission|delivery-authority|bounded-slice|vn-t16-admission|vn-t16-closeout|vn-t16-execution) ;; *) echo 'ERROR: invalid harness verification mode' >&2; exit 2 ;; esac
+case "$mode" in all|proof-only|cleanup-failure|heartbeat|b2|rf06-process|rf07a|rf07b|rf08|rf09|rf10|manual-admission|delivery-authority|bounded-slice|vn-t16-admission|vn-t16-closeout|vn-t16-execution|run-closeout) ;; *) echo 'ERROR: invalid harness verification mode' >&2; exit 2 ;; esac
 # The cross-component fixture is required in full and manual-admission runs.
 # Other focused VN-T11 modes keep their existing toolchain requirements.
 if [[ "$mode" == all || "$mode" == manual-admission || "$mode" == delivery-authority || "$mode" == bounded-slice || "$mode" == vn-t16-admission || "$mode" == vn-t16-execution ]]; then
   command -v java >/dev/null || { echo 'ERROR: Java 21+ required for private admission fixture' >&2; exit 2; }
+fi
+if [[ "$mode" == vn-t16-execution && ! -f "${ASEP_VN_T16_NODE_RUNTIME:-}/manifest.json" ]]; then
+  echo 'ERROR: ASEP_VN_T16_NODE_RUNTIME must name the pinned Node export with manifest.json' >&2
+  exit 2
 fi
 run_id="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 nonce="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -50,7 +54,7 @@ cleanup() {
   local result=$? cid actual cleanup_failed=false
   trap - EXIT INT TERM
   stop_active
-  for resource in flyway_delivery flyway_v20_validate flyway_v20_migrate flyway_v19_validate flyway_v19_migrate flyway_v18_validate flyway_v18_migrate flyway_v17_validate flyway_v17_migrate flyway_v16_validate flyway_v14 flyway_v13 flyway_v12 flyway_v11 flyway_v10 flyway_v9 flyway_v8 flyway_v7 flyway_v6 flyway postgres; do
+  for resource in flyway_delivery flyway_v21_validate flyway_v21_migrate flyway_v20_validate flyway_v20_migrate flyway_v19_validate flyway_v19_migrate flyway_v18_validate flyway_v18_migrate flyway_v17_validate flyway_v17_migrate flyway_v16_validate flyway_v14 flyway_v13 flyway_v12 flyway_v11 flyway_v10 flyway_v9 flyway_v8 flyway_v7 flyway_v6 flyway postgres; do
     if [[ -s "$private_dir/$resource.cid" ]]; then
       read -r cid < "$private_dir/$resource.cid" || true
       [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || { cleanup_failed=true; continue; }
@@ -197,6 +201,7 @@ SQL
 target=5
 if [[ "$mode" == vn-t16-execution ]]; then target=16; fi
 if [[ "$mode" == vn-t16-admission || "$mode" == vn-t16-closeout ]]; then target=13; fi
+if [[ "$mode" == run-closeout ]]; then target=21; fi
 phase="Flyway V1-V$target"
 printf 'FLYWAY_URL=jdbc:postgresql://127.0.0.1:%s/%s\nFLYWAY_USER=asep_orch_migrator\nFLYWAY_PASSWORD=%s\nFLYWAY_SCHEMAS=orchestration\nFLYWAY_DEFAULT_SCHEMA=orchestration\nFLYWAY_BASELINE_ON_MIGRATE=false\n' \
   "$port" "$database" "$migrator_password" > "$private_dir/flyway.env"
@@ -214,7 +219,7 @@ history="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database
   "SELECT string_agg(version,',' ORDER BY installed_rank) FROM orchestration.flyway_schema_history WHERE success")"
 [[ "$history" == "$(seq -s, 1 "$target")" ]] || fail
 if [[ "$mode" == vn-t16-execution ]]; then
-  for resource in flyway_v16_validate flyway_v17_migrate flyway_v17_validate flyway_v18_migrate flyway_v18_validate flyway_v19_migrate flyway_v19_validate flyway_v20_migrate flyway_v20_validate; do
+  for resource in flyway_v16_validate flyway_v17_migrate flyway_v17_validate flyway_v18_migrate flyway_v18_validate flyway_v19_migrate flyway_v19_validate flyway_v20_migrate flyway_v20_validate flyway_v21_migrate flyway_v21_validate; do
     phase="VN-T16 upgrade $resource"
     action=validate
     target=17
@@ -222,6 +227,7 @@ if [[ "$mode" == vn-t16-execution ]]; then
     if [[ "$resource" == flyway_v18_* ]]; then target=18; fi
     if [[ "$resource" == flyway_v19_* ]]; then target=19; fi
     if [[ "$resource" == flyway_v20_* ]]; then target=20; fi
+    if [[ "$resource" == flyway_v21_* ]]; then target=21; fi
     if [[ "$resource" == *_migrate ]]; then action=migrate; fi
     docker_cmd create --cidfile "$private_dir/$resource.cid" --label "$owner_label=$run_id" \
       --network host --env-file "$private_dir/flyway.env" \
@@ -234,8 +240,8 @@ if [[ "$mode" == vn-t16-execution ]]; then
   done
   history="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c \
     "SELECT string_agg(version,',' ORDER BY installed_rank) FROM orchestration.flyway_schema_history WHERE success")"
-  [[ "$history" == "$(seq -s, 1 20)" ]] || fail
-  echo 'VN-T16 disposable Flyway V16 validation and V17–V20 migrate + validate PASS'
+  [[ "$history" == "$(seq -s, 1 21)" ]] || fail
+  echo 'VN-T16 disposable Flyway V16 validation and V17–V21 migrate + validate PASS'
 fi
 phase='least-privilege assertions'
 rights="$(docker_cmd exec "$postgres_id" psql -X -qAt -U postgres -d "$database" -c \
@@ -272,6 +278,18 @@ if [[ "$mode" == vn-t16-execution ]]; then
   ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
   run_bounded 120 go test -race -count=1 -tags=integration,deliveryauthority -timeout=90s -v \
     -run '^Test(VnT16(Execution|ExpiredInvestigationCloseout)|ControlledDelivery|DeliveryAuthority)' ./internal/workflow
+  exit 0
+fi
+
+if [[ "$mode" == run-closeout ]]; then
+  phase='Owner closeout of stuck runs on the complete V1-V21 schema'
+  ASEP_DELIVERY_AUTHORITY_TEST_PASSWORD="$authority_password" \
+  ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
+  run_bounded 120 go test -race -count=1 -tags=integration,deliveryauthority -timeout=90s -v \
+    -run '^TestRunCloseout' ./internal/workflow > "$private_dir/run-closeout.log" 2>&1 || { cat "$private_dir/run-closeout.log"; fail; }
+  cat "$private_dir/run-closeout.log"
+  grep -q '^--- PASS: TestRunCloseout' "$private_dir/run-closeout.log" || fail
+  if grep -q -- '--- SKIP:' "$private_dir/run-closeout.log"; then fail; fi
   exit 0
 fi
 
@@ -557,26 +575,32 @@ root=pathlib.Path(sys.argv[1])
 PYCROSS
 fi
 
-authority_pattern='^Test(DeliveryAuthority|ControlledDelivery|DeliveryMessages)'
-if [[ "$mode" == all || "$mode" == delivery-authority || "$mode" == bounded-slice ]]; then authority_pattern='^Test(DeliveryAuthority|ControlledDelivery|DeliveryMessages|DeliveryPipeline)'; fi
-if [[ "$mode" == all || "$mode" == bounded-slice ]]; then authority_pattern='^Test(DeliveryAuthority|ControlledDelivery|DeliveryMessages|DeliveryPipeline|BoundedSlice)'; fi
-if [[ "$mode" == bounded-slice ]]; then authority_pattern='^Test(DeliveryAuthority|BoundedSlice)'; fi
+# The Java/Go process pipeline has its own bound; together the groups exceeded one.
+authority_patterns=('^Test(DeliveryAuthority|ControlledDelivery|DeliveryMessages)')
+if [[ "$mode" == all || "$mode" == delivery-authority || "$mode" == bounded-slice ]]; then authority_patterns+=('^TestDeliveryPipeline'); fi
+if [[ "$mode" == all || "$mode" == bounded-slice ]]; then authority_patterns[0]='^Test(DeliveryAuthority|ControlledDelivery|DeliveryMessages|BoundedSlice)'; fi
+if [[ "$mode" == bounded-slice ]]; then authority_patterns=('^Test(DeliveryAuthority|BoundedSlice)'); fi
 phase='protected delivery authority PostgreSQL regression'
 # Suite wall-time includes both legacy delivery and VN-T15 process matrices.
 # It does not change any per-run, lease, verification or evidence expiry.
 # Only this dedicated group receives owned-fixture authority/migration passwords.
 # Never export these to legacy worker/agent child-process fixtures.
-if ! ASEP_DELIVERY_AUTHORITY_TEST_PASSWORD="$authority_password" \
-ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
-ASEP_DELIVERY_FIXTURE_CONFIG="$private_dir/cross-component.json" \
-run_bounded 240 go test -race -count=1 -tags=integration,deliveryauthority -timeout=180s -v \
-  -run "$authority_pattern" ./internal/workflow > "$private_dir/delivery-authority.log" 2>&1; then
-  cat "$private_dir/delivery-authority.log"
-  fail
-fi
+for authority_pattern in "${authority_patterns[@]}"; do
+  if ! ASEP_DELIVERY_AUTHORITY_TEST_PASSWORD="$authority_password" \
+  ASEP_DELIVERY_MIGRATOR_TEST_PASSWORD="$migrator_password" \
+  ASEP_DELIVERY_FIXTURE_CONFIG="$private_dir/cross-component.json" \
+  run_bounded 240 go test -race -count=1 -tags=integration,deliveryauthority -timeout=180s -v \
+    -run "$authority_pattern" ./internal/workflow >> "$private_dir/delivery-authority.log" 2>&1; then
+    cat "$private_dir/delivery-authority.log"
+    fail
+  fi
+done
 cat "$private_dir/delivery-authority.log"
 if grep -q -- '--- SKIP:' "$private_dir/delivery-authority.log"; then fail; fi
 [[ "$(grep -c '^--- PASS: TestDeliveryAuthority' "$private_dir/delivery-authority.log")" == 9 ]] || fail
+if [[ "${#authority_patterns[@]}" == 2 ]]; then
+  grep -q '^--- PASS: TestDeliveryPipelineAcrossActualJavaGoContracts (' "$private_dir/delivery-authority.log" || fail
+fi
 if [[ "$mode" == all || "$mode" == bounded-slice ]]; then
   for expected in TestBoundedSliceAcrossJavaGoPython TestBoundedSliceSafetyMatrix TestBoundedSliceSealRequiredBeforeImplementationSuccess TestBoundedSliceIssuedSealCannotFollowCorrection; do
     grep -q "^--- PASS: $expected (" "$private_dir/delivery-authority.log" || fail
@@ -594,6 +618,8 @@ fi
 
 phase='Go vet and unit regressions'
 run_bounded 120 go vet -tags=integration,postgresrestart ./...
+# Compile and vet the protected VN-T16 fixtures even where their Node runtime is absent.
+run_bounded 120 go vet -tags=integration,deliveryauthority ./...
 run_bounded 120 go test -race -count=1 -timeout=90s ./...
 phase='integration test discovery'
 run_bounded 60 go test -tags=integration -list '^Test' ./... > "$private_dir/discovery"
@@ -842,5 +868,8 @@ if [[ "$mode" == heartbeat ]]; then
   exit 0
 fi
 phase='race-enabled PostgreSQL regression suite'
-run_bounded 240 go test -race -count=1 -tags=integration -timeout=180s -v ./...
+# The closeout test consumes the same one-shot command as controlled admission.
+# It needs its own database: ASEP_VN_T11_HARNESS_MODE=vn-t16-closeout.
+run_bounded 240 go test -race -count=1 -tags=integration -timeout=180s -v \
+  -skip '^TestVnT16ExpiredInvestigationCloseout$' ./...
 echo 'VN-T11/VN-T14 disposable verification PASS: proof guard, V1-V14 + Java V1-V7, B0/B1/B2/RF-06/RF-07/RF-08/RF-09/RF-10 regressions'

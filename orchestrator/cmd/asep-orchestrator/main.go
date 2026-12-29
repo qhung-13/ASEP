@@ -76,6 +76,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && (os.Args[1] == "run-closeout-status" || os.Args[1] == "run-closeout-apply") {
+		if err := deliveryapi.RunCloseout(os.Args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "Owner run closeout unavailable or denied; query run-closeout-status before any retry")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "serve-vn-t16-intake" {
 		if err := deliveryapi.RunVnT16Intake(); err != nil {
 			fmt.Fprintln(os.Stderr, "protected VN-T16 admission unavailable")

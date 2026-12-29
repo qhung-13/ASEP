@@ -111,7 +111,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA orchestration AUTHORIZATION asep_orch_migrator;
 CREATE SCHEMA code_delivery AUTHORIZATION asep_delivery_migrator;
 SQL
-for version in {1..20}; do
+for version in {1..21}; do
     { printf '%s\n' 'SET ROLE asep_orch_migrator; SET search_path=orchestration;'
       cat "$repo"/orchestrator/db/migrations/V"$version"__*.sql; } | sql >>"$fixture/sql.log" 2>&1
 done
